@@ -288,6 +288,28 @@ async fn recipients_are_enabled_subscribed_candidates() {
         joins.iter().map(|r| r.pubkey.clone()).collect::<Vec<_>>(),
         vec![a.to_vec(), b.to_vec()]
     );
+
+    // A job event belongs to no team, so a team filter does not hide it; the subscription does.
+    let set = "UPDATE maxplayer_agent_webhooks SET teams = $1, events = $2 \
+               WHERE community_id = $3 AND pubkey = $4";
+    for (subscribed, heard) in [("team.message", vec![]), ("job.failed", vec![a.to_vec()])] {
+        sqlx::query(set)
+            .bind(vec![Uuid::new_v4()])
+            .bind(vec![subscribed.to_owned()])
+            .bind(community.as_uuid())
+            .bind(a.as_slice())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        for (event, want) in [("job.failed", heard), ("team.message", vec![])] {
+            let got = db
+                .maxplayer_webhook_recipients(community, &candidates, event, None, OPEN)
+                .await
+                .unwrap();
+            let got: Vec<_> = got.into_iter().map(|r| r.pubkey).collect();
+            assert_eq!(got, want, "{subscribed} registration, {event}");
+        }
+    }
     assert!(db
         .maxplayer_webhook_recipients(community, &[], "team.message", None, OPEN)
         .await

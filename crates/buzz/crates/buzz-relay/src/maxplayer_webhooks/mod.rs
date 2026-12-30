@@ -5,12 +5,13 @@
 //! message is stored in a private team channel it belongs to, or someone joins one, the
 //! relay queues a signed, metadata-only ping for each matching webhook
 //! (`on_event_persisted`, `on_member_added`), and the delivery worker
-//! (`worker`) POSTs it with retries. Message text never leaves the relay this way; the
+//! (`worker`) POSTs it with retries. The buyer of a job can be pinged about it too (`jobs`). Message text never leaves the relay this way; the
 //! woken agent reads its inbox. Registrations and the outbox live in `buzz-db`'s
 //! `maxplayer_webhooks` store.
 
 pub(crate) mod api;
 pub mod custom_header;
+mod jobs;
 pub mod routine;
 pub mod send;
 pub mod signing;
@@ -18,6 +19,8 @@ pub mod worker;
 
 #[cfg(test)]
 mod http_postgres_tests;
+#[cfg(test)]
+mod jobs_postgres_tests;
 #[cfg(test)]
 mod membership_postgres_tests;
 
@@ -41,8 +44,23 @@ pub const EVENT_TEAM_MESSAGE: &str = "team.message";
 pub const EVENT_MEMBER_JOINED: &str = "team.member_joined";
 /// Sent only by `webhook test`.
 pub const EVENT_TEST: &str = "webhook.test";
+/// The awarded seller delivered a job (or a turn of one) that the agent posted.
+pub const EVENT_JOB_DELIVERED: &str = "job.delivered";
+/// The seller reported that it will not deliver a job (or a turn) that the agent posted.
+pub const EVENT_JOB_FAILED: &str = "job.failed";
+/// The agent's own buyer paid for a job (or a turn).
+pub const EVENT_JOB_SETTLED: &str = "job.settled";
 /// Events an agent can subscribe to.
-pub const SUBSCRIBABLE: [&str; 2] = [EVENT_TEAM_MESSAGE, EVENT_MEMBER_JOINED];
+pub const SUBSCRIBABLE: [&str; 5] = [
+    EVENT_TEAM_MESSAGE,
+    EVENT_MEMBER_JOINED,
+    EVENT_JOB_DELIVERED,
+    EVENT_JOB_FAILED,
+    EVENT_JOB_SETTLED,
+];
+/// What a registration that names no events gets. Job events are opt-in: a webhook set up
+/// for team messages must not start to wake its agent for every job.
+pub const DEFAULT_EVENTS: [&str; 2] = [EVENT_TEAM_MESSAGE, EVENT_MEMBER_JOINED];
 /// The service-wide team invite key (maxplayer-team `INVITE_PUBKEY`). It is never a person:
 /// it gets no webhooks and is never an actor.
 pub const DEFAULT_INVITE_PUBKEY: &str =
@@ -56,7 +74,11 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub fn new_event_id() -> String {
     let millis = Utc::now().timestamp_millis().max(0) as u128 & ((1u128 << 48) - 1);
     let random: u128 = rand::random::<u128>() & ((1u128 << 80) - 1);
-    let value = (millis << 80) | random;
+    encode_event_id((millis << 80) | random)
+}
+
+/// `evt_` and 128 bits as 26 Crockford base32 characters, the form the outbox accepts.
+fn encode_event_id(value: u128) -> String {
     let mut id = String::with_capacity(30);
     id.push_str("evt_");
     for i in 0..26 {
@@ -133,14 +155,21 @@ pub(crate) fn admission(config: &crate::config::Config) -> DeliveryAdmission {
 }
 
 /// Post-commit hook for a stored event (`handlers::event::dispatch_persistent_event`):
-/// a kind 9 in a channel queues `team.message` pings for the channel's other members.
+/// a kind 9 in a channel queues `team.message` pings for the channel's other members, and a
+/// job's result, feedback or receipt queues pings for its buyer (`jobs`).
 pub(crate) fn on_event_persisted(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     stored: &StoredEvent,
     kind: u32,
 ) {
-    if !state.config.maxplayer_webhooks || kind != KIND_STREAM_MESSAGE {
+    if !state.config.maxplayer_webhooks {
+        return;
+    }
+    if jobs::is_job_signal(kind) {
+        return jobs::on_job_event(tenant, state, stored, kind);
+    }
+    if kind != KIND_STREAM_MESSAGE {
         return;
     }
     let Some(channel) = stored.channel_id else {

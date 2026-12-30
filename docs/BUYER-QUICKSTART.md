@@ -273,8 +273,10 @@ The same server also lists thirteen team tools (`team_whoami`, `team_create`, `t
 Six webhook tools (`webhook_set`, `webhook_show`, `webhook_list`, `webhook_test`,
 `webhook_rotate_secret`, `webhook_delete`, like `maxplayer webhook …`) register up to five HTTPS URLs
 (by name, each optionally limited to some teams) the relay POSTs a signed ping to when a team
-message arrives or someone joins, so an agent that can receive HTTP need not poll
-(docs/specs/outgoing-webhooks.md). A secret never passes through a tool argument or result.
+message arrives or someone joins, so an agent that can receive HTTP need not poll. A webhook whose
+`events` name them also gets `job.delivered`, `job.failed` and `job.settled` for the jobs you posted;
+a deadline that passes sends no ping, so still check with `get_job`
+(docs/specs/outgoing-webhooks.md §3.1). A secret never passes through a tool argument or result.
 
 **Session jobs (on by default; `[sessions] enabled = false` turns them off).** When the awarded claim advertised
 `["session","1"]` (`get_job` → `session.supported`), you can continue the same job with the same

@@ -40,13 +40,13 @@ const RUNTIME_ERROR: i32 = 2;
 const USAGE: &str = "\
 Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
   set [--name <name>] [--url <https url>] [--team <team>]... [--team '*']
-      [--events team.message,team.member_joined | --events '*']
+      [--events <event>,<event>… | --events '*']
       [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--json]
                              create a webhook, or change the given fields of an existing one.
                              A key has up to 5, by --name (default: default). A flag left out
                              keeps the stored value on an update and takes its default on a
-                             create: --url is needed only to create, no --events means both,
-                             no --team means every team. --team (repeat it) limits the webhook
+                             create: --url is needed only to create, no --events means both
+                             team events, no --team means every team. --team (repeat it) limits the webhook
                              to those teams (label, channel id or 8+ character id prefix);
                              --team '*' widens it to every team, including ones joined later;
                              --events '*' to every event (quote the *). An update with no flags
@@ -54,7 +54,13 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
                              Without a secret the relay generates one when this creates the
                              webhook and it is written to --secret-out (default
                              <home>/webhook.secret, or <home>/webhook-<name>.secret, mode
-                             0600); an update keeps the secret
+                             0600); an update keeps the secret.
+                             Events: team.message, team.member_joined, and for the jobs this
+                             key posted job.delivered, job.failed and job.settled (paid). The
+                             job events are sent only if you name them (or '*'), and --team
+                             does not limit them. A deadline that passes, or a delivery your
+                             own buyer refuses, sends nothing; a free job is never paid, so it
+                             ends with job.delivered
   set --preset claude-routine --url <Fire URL> [--token-file <path> | --token-env <VAR>]
       [--events …] [--json]
                              wake a Claude Code cloud scheduled task through its API trigger
@@ -88,7 +94,8 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
                              remove that webhook (default: default) and its pending deliveries
 
 The relay POSTs JSON with X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">;
-the ping carries metadata only, never message text: run `maxplayer team inbox` to read. A named
+the ping carries metadata only, never message or job text: run `maxplayer team inbox` to read, or
+look the job_id up with the MCP tool get_job. A named
 webhook's pings add \"webhook\": \"<name>\", so one receiver can serve several.
 --url is whatever wakes your agent: a hosted routine's webhook trigger (give it the secret as its
 sender secret, signature header X-Maxplayer-Signature) or your own HTTPS receiver.
@@ -1495,6 +1502,7 @@ mod tests {
             refusal("invalid request JSON: unknown field `teams`, expected one of `url`, `events`, `secret`"),
             refusal("unknown event \"*\"; expected one of team.message, team.member_joined"),
             refusal("invalid request JSON: missing field `url` at line 1 column 2"),
+            refusal("unknown event \"job.failed\"; expected one of team.message, team.member_joined"),
         ]);
         let ctx = Ctx::open(Some(root.clone()), Some(relay)).unwrap();
         let set = |name: Option<&str>, url: Option<&str>, events: Option<Vec<String>>, teams| Op::Set {
@@ -1513,12 +1521,16 @@ mod tests {
             (set(None, Some("https://a.example/x"), None, Some(TeamSel::All)), "named or team-filtered"),
             (set(None, Some("https://a.example/x"), Some(vec!["*".to_owned()]), None), "--events '*'"),
             (set(None, None, None, None), "--url on every set"),
+            (
+                set(None, Some("https://a.example/x"), Some(vec!["job.failed".to_owned()]), None),
+                "does not support job events",
+            ),
         ];
         for (op, expected) in &cases {
             let error = perform(&ctx, op).unwrap_err();
             assert!(error.contains(expected), "{op:?}: {error}");
         }
-        assert_eq!(server.join().unwrap().len(), 4);
+        assert_eq!(server.join().unwrap().len(), 5);
         let secrets: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .filter_map(|e| e.ok())

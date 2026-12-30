@@ -898,7 +898,8 @@ fn admitted_sql(m: &str, o: &str, a: &str) -> String {
 
 /// Enabled webhooks among `candidates`' subscribed to `event` in `team` whose agent still
 /// passes `admission`. A webhook limited to some teams matches only an event in one of
-/// them (with `team: None`, only webhooks of every team match). One agent can have several.
+/// them (with `team: None`, only webhooks of every team match). A `job.*` event belongs to
+/// no team, so the filter does not apply to it. One agent can have several.
 pub async fn subscribed_recipients(
     pool: &PgPool,
     community: CommunityId,
@@ -914,7 +915,7 @@ pub async fn subscribed_recipients(
     let sql = format!(
         "SELECT w.pubkey, w.name, w.generation FROM maxplayer_agent_webhooks w \
          WHERE w.community_id = $1 AND w.enabled AND w.pubkey = ANY($2) AND $3 = ANY(w.events) \
-           AND (w.teams IS NULL OR $7::uuid = ANY(w.teams)) \
+           AND (w.teams IS NULL OR $7::uuid = ANY(w.teams) OR starts_with($3, 'job.')) \
            AND {} \
          ORDER BY w.pubkey, w.name",
         admitted_sql("$4", "$5", "$6")

@@ -22,7 +22,10 @@
 use chrono::TimeDelta;
 use serde_json::{json, Value};
 
-use super::{EVENT_MEMBER_JOINED, EVENT_TEAM_MESSAGE, EVENT_TEST};
+use super::{
+    EVENT_JOB_DELIVERED, EVENT_JOB_FAILED, EVENT_JOB_SETTLED, EVENT_MEMBER_JOINED,
+    EVENT_TEAM_MESSAGE, EVENT_TEST,
+};
 
 /// Fires per scheduled task per hour. Claude Code docs, "Usage and limits"
 /// (https://code.claude.com/docs/en/routines, 2026-12-14): "Run now, API fires, and setting a
@@ -64,6 +67,8 @@ pub fn cap_label(cap: usize, window: TimeDelta) -> String {
 }
 /// The command the woken task runs.
 pub const INBOX_COMMAND: &str = "maxplayer team inbox --json";
+/// How the woken task looks a job up. The buyer that posted it holds the details.
+const JOB_HINT: &str = "Use the maxplayer tool `get_job` with this job id for the details.";
 /// Longest single value copied from the payload into the text.
 const MAX_FIELD_LEN: usize = 100;
 
@@ -83,13 +88,22 @@ fn id_field(value: &Value) -> String {
     }
 }
 
-/// The actor's npub, else its hex key.
-fn actor(payload: &Value) -> String {
-    let npub = id_field(&payload["actor"]["npub"]);
+/// An actor's npub, else its hex key.
+fn actor(who: &Value) -> String {
+    let npub = id_field(&who["npub"]);
     if npub != "?" {
         return npub;
     }
-    id_field(&payload["actor"]["pubkey"])
+    id_field(&who["pubkey"])
+}
+
+/// `job <id>`, with the follow-up when the event is about a later turn of a session job.
+fn job(payload: &Value) -> String {
+    let job = id_field(&payload["job_id"]);
+    match id_field(&payload["followup_id"]).as_str() {
+        "?" => format!("job {job}"),
+        followup => format!("job {job}, follow-up {followup}"),
+    }
 }
 
 /// The command the woken task runs: [`INBOX_COMMAND`], or for a webhook limited to some teams
@@ -118,13 +132,30 @@ pub fn render_text(payload: &Value, team_only: bool) -> String {
                 "Maxplayer team.message: {count} new {noun} in team {team}, latest {} from {}. \
                  Event {id}. Run `{inbox}` to read them.",
                 id_field(&payload["message_id"]),
-                actor(payload),
+                actor(&payload["actor"]),
             )
         }
         EVENT_MEMBER_JOINED => format!(
             "Maxplayer team.member_joined: {} joined team {team}. Event {id}. \
              Run `{inbox}` to read anything new.",
-            actor(payload),
+            actor(&payload["actor"]),
+        ),
+        EVENT_JOB_DELIVERED => format!(
+            "Maxplayer job.delivered: seller {} delivered {}. Event {id}. {JOB_HINT}",
+            actor(&payload["seller"]),
+            job(payload),
+        ),
+        EVENT_JOB_FAILED => format!(
+            "Maxplayer job.failed: seller {} will not deliver {} (reason {}). Event {id}. \
+             {JOB_HINT}",
+            actor(&payload["seller"]),
+            job(payload),
+            id_field(&payload["reason_code"]),
+        ),
+        EVENT_JOB_SETTLED => format!(
+            "Maxplayer job.settled: {} by seller {} is paid. Event {id}. {JOB_HINT}",
+            job(payload),
+            actor(&payload["seller"]),
         ),
         EVENT_TEST => format!(
             "Maxplayer webhook.test: a test fire from `maxplayer webhook test`; there is \
@@ -192,6 +223,37 @@ mod tests {
             "Maxplayer webhook.test: a test fire from `maxplayer webhook test`; there is nothing \
              new to read. Event evt_T."
         );
+    }
+
+    #[test]
+    fn job_texts_point_at_the_job_not_the_inbox() {
+        let job = "ab".repeat(32);
+        let mut p = json!({
+            "id": "evt_J", "event": EVENT_JOB_DELIVERED, "created_at": 1, "job_id": job,
+            "seller": super::super::actor(ACTOR), "result_id": "cd".repeat(32),
+        });
+        assert_eq!(
+            render_text(&p, false),
+            format!(
+                "Maxplayer job.delivered: seller {NPUB} delivered job {job}. Event evt_J. Use the \
+                 maxplayer tool `get_job` with this job id for the details."
+            )
+        );
+        p["event"] = json!(EVENT_JOB_SETTLED);
+        assert!(render_text(&p, false).contains(&format!("job {job} by seller {NPUB} is paid.")));
+        let turn = "ef".repeat(32);
+        p["event"] = json!(EVENT_JOB_FAILED);
+        p["reason_code"] = json!("session_expired");
+        p["followup_id"] = json!(turn);
+        // A team filter on the webhook does not make a job text name an inbox.
+        let text = render_text(&p, true);
+        assert!(
+            text.contains(&format!(
+                "will not deliver job {job}, follow-up {turn} (reason session_expired)."
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("inbox"), "{text}");
     }
 
     /// Whatever a payload carries, only id-shaped values reach the text: no message text,
