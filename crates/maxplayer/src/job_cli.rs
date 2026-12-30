@@ -1,5 +1,6 @@
 //! `maxplayer job list` — show the jobs that are still in work.
 //! `maxplayer job watch` — wait until posted jobs end, then exit.
+//! `maxplayer job seller` — show what one seller announces: price, free seats, what it can run.
 //!
 //! Why `watch` exists: `get_job` is an MCP call, so it can wait only a few seconds, and a job often takes
 //! minutes. An agent then has to call it again and again. This command does that wait outside the
@@ -20,6 +21,8 @@ const USAGE_ERROR: i32 = 1;
 const RUNTIME_ERROR: i32 = 2;
 /// Every job ended, and at least one of them did not settle.
 const NOT_SETTLED: i32 = 3;
+/// `job seller`: the read worked, and the seller cannot take a job now.
+const NOT_AVAILABLE: i32 = 3;
 /// `--timeout-secs` ran out with a job still in work.
 const TIMED_OUT: i32 = 4;
 
@@ -44,6 +47,8 @@ const UNCONFIRMED_AWARD_SECS: u64 = 900;
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Opts {
     job_ids: Vec<String>,
+    /// `job seller`: the seller's public key in hex.
+    seller: String,
     timeout_secs: Option<u64>,
     json: bool,
     home: Option<PathBuf>,
@@ -212,6 +217,8 @@ trait World {
     fn read(&mut self, job_id: &str, limit: Duration) -> Result<Value, String>;
     /// The daemon's `list_jobs` view.
     fn list(&mut self, limit: Duration) -> Result<Value, String>;
+    /// The daemon's `get_seller` view.
+    fn seller(&mut self, pubkey: &str, limit: Duration) -> Result<Value, String>;
     /// Seconds since the Unix epoch.
     fn now(&mut self) -> u64;
     fn sleep(&mut self, pause: Duration);
@@ -501,6 +508,125 @@ fn listed_line(job: &Value, now: u64) -> String {
     line
 }
 
+fn parse_seller(args: &[String]) -> Result<Opts, String> {
+    let mut opts = Opts::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => opts.json = true,
+            "--home" => {
+                opts.home = Some(PathBuf::from(args.next().ok_or("--home requires a value")?))
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
+            _ if !opts.seller.is_empty() => return Err("job seller takes one seller".to_owned()),
+            // The value is not repeated: it can be a secret key pasted by mistake.
+            key => {
+                opts.seller = nostr_sdk::PublicKey::parse(key)
+                    .map_err(|_| "not a public key (64 hex characters or npub1...)")?
+                    .to_hex();
+            }
+        }
+    }
+    if opts.seller.is_empty() {
+        return Err("job seller requires a <npub|hex>".to_owned());
+    }
+    Ok(opts)
+}
+
+fn seller(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let view = world.seller(&opts.seller, READ_TIMEOUT).and_then(|view| {
+        if view["status"].is_string() {
+            Ok(view)
+        } else {
+            Err("the buyer daemon returned no seller status".to_owned())
+        }
+    });
+    let view = match view {
+        Ok(view) => view,
+        Err(error) => {
+            let _ = writeln!(err, "could not look up the seller: {error}");
+            return RUNTIME_ERROR;
+        }
+    };
+    let text = if opts.json {
+        view.to_string()
+    } else {
+        seller_text(&view)
+    };
+    let _ = writeln!(out, "{text}");
+    if view["status"] == "available" {
+        SUCCESS
+    } else {
+        NOT_AVAILABLE
+    }
+}
+
+/// One seller for a person. What the seller did not state is left out.
+fn seller_text(view: &Value) -> String {
+    // The seller wrote these: cleaned, so they cannot break the line or hide characters.
+    let text = |value: &Value| value.as_str().and_then(clean_seller_reason);
+    let list = |value: &Value| {
+        let items: Vec<String> = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(text)
+            .collect();
+        (!items.is_empty()).then(|| items.join(", "))
+    };
+    let said = &view["announcement"];
+    let mut lines = vec![
+        format!(
+            "seller: {} {}",
+            text(&view["name"]).unwrap_or_else(|| "(no name)".to_owned()),
+            text(&view["npub"]).unwrap_or_default()
+        ),
+        format!(
+            "status: {} - {}",
+            text(&view["status"]).unwrap_or_default(),
+            text(&view["note"]).unwrap_or_default()
+        ),
+    ];
+    if let Some(rate) = said["rate_sats"].as_u64() {
+        lines.push(if said["takes_free_jobs"] == true {
+            "price: free (it takes no payment)".to_owned()
+        } else {
+            format!("price: {rate} sats or more")
+        });
+    }
+    if let (Some(free), Some(total)) = (said["slots_free"].as_u64(), said["slots_total"].as_u64()) {
+        lines.push(format!("seats: {free} of {total} free"));
+    }
+    let models: Vec<String> = said["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some(format!(
+                "{} ({})",
+                text(&entry["model"])?,
+                text(&entry["family"])?
+            ))
+        })
+        .collect();
+    for (label, value) in [
+        ("agents", list(&said["agents"])),
+        ("models", (!models.is_empty()).then(|| models.join(", "))),
+        ("can do", list(&said["capabilities"])),
+        ("hardware", text(&said["hardware"])),
+        ("mints", list(&said["accepted_mints"])),
+        ("error", text(&said["error"])),
+    ] {
+        if let Some(value) = value {
+            lines.push(format!("{label}: {value}"));
+        }
+    }
+    if let Some(age) = said["age_secs"].as_u64() {
+        lines.push(format!("announced: {} ago", span(age)));
+    }
+    lines.join("\n")
+}
+
 /// A length of time in its largest whole unit.
 fn span(secs: u64) -> String {
     match secs {
@@ -517,6 +643,7 @@ fn usage(to: &mut dyn Write) {
         "Usage:\n\
          \x20 maxplayer job list [--json] [--home <path>]\n\
          \x20 maxplayer job watch <job_id>... [--timeout-secs <n>] [--json] [--home <path>]\n\
+         \x20 maxplayer job seller <npub|hex> [--json] [--home <path>]\n\
          \n\
          list: shows every job of this home that is still in work, one per line, whichever session\n\
          posted it (--json: one JSON object per job). Exit codes: 0 read, 1 usage error, 2 not readable.\n\
@@ -532,7 +659,13 @@ fn usage(to: &mut dyn Write) {
          Outcomes: settled, failed, collect_required, released, not_awarded, award_unconfirmed,\n\
          not_delivered, publish_refused, not_found (and timeout, with --timeout-secs)\n\
          Exit codes: 0 every job settled, 1 usage error, 2 a job could not be read,\n\
-         3 every job ended but at least one did not settle, 4 the timeout ran out"
+         3 every job ended but at least one did not settle, 4 the timeout ran out\n\
+         \n\
+         seller: shows what one seller announces: price, free seats, what it can run, and whether it can\n\
+         take a job now (--json: one JSON object). It only reads. These are the seller's own claims.\n\
+         Status: available, busy, named_buyers_only, no_targeted_jobs, not_accepting, not_serving,\n\
+         offline, no_announcement, unreadable\n\
+         Exit codes: 0 available, 1 usage error, 2 the relay could not be read, 3 any other status"
     );
 }
 
@@ -553,6 +686,15 @@ impl World for Daemon {
 
     fn list(&mut self, limit: Duration) -> Result<Value, String> {
         crate::daemon::ensure_then_call_within(&self.home, "list_jobs", json!({}), limit)
+    }
+
+    fn seller(&mut self, pubkey: &str, limit: Duration) -> Result<Value, String> {
+        crate::daemon::ensure_then_call_within(
+            &self.home,
+            "get_seller",
+            json!({ "seller_pubkey": pubkey }),
+            limit,
+        )
     }
 
     fn now(&mut self) -> u64 {
@@ -579,6 +721,9 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         Some((verb, rest)) if verb == "list" => parse_list(rest).map(|opts| (list as Verb, opts)),
         Some((verb, rest)) if verb == "watch" => {
             parse_watch(rest).map(|opts| (watch as Verb, opts))
+        }
+        Some((verb, rest)) if verb == "seller" => {
+            parse_seller(rest).map(|opts| (seller as Verb, opts))
         }
         Some((verb, _)) => Err(format!("unknown job command {verb}")),
         None => Err("job requires a command".to_owned()),
@@ -672,6 +817,9 @@ mod tests {
         fn list(&mut self, _: Duration) -> Result<Value, String> {
             self.reads.get_mut("list").unwrap().remove(0)
         }
+        fn seller(&mut self, pubkey: &str, _: Duration) -> Result<Value, String> {
+            self.reads.get_mut(pubkey).unwrap().remove(0)
+        }
         fn now(&mut self) -> u64 {
             self.now
         }
@@ -679,6 +827,89 @@ mod tests {
             assert!(!pause.is_zero(), "a zero pause would spin");
             self.now += pause.as_secs();
         }
+    }
+
+    fn look_up(answer: Result<Value, String>, extra: &[&str]) -> (i32, String, String) {
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let mut args = vec![key.to_owned()];
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        let mut world = Script::new(vec![(key.to_owned(), vec![answer])]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = seller(
+            &mut world,
+            &parse_seller(&args).unwrap(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn seller_prints_what_is_stated_and_exits_by_status() {
+        let mut view = json!({
+            "npub": "npub1x", "name": "Ada\nstatus: free", "status": "available", "note": "ready",
+            "announcement": {
+                "age_secs": 130, "rate_sats": 21, "takes_free_jobs": false,
+                "slots_total": 3, "slots_free": 2, "agents": ["claude", "codex"],
+                "models": [{"family": "claude-code", "model": "opus"}], "capabilities": [],
+                "hardware": null, "accepted_mints": ["https://mint.example"],
+            },
+        });
+        let (code, out, _) = look_up(Ok(view.clone()), &[]);
+        assert_eq!(code, SUCCESS);
+        assert_eq!(
+            out,
+            "seller: Ada status: free npub1x\nstatus: available - ready\nprice: 21 sats or more\n\
+             seats: 2 of 3 free\nagents: claude, codex\nmodels: opus (claude-code)\n\
+             mints: https://mint.example\nannounced: 2m ago\n"
+        );
+        let (_, out, _) = look_up(Ok(view.clone()), &["--json"]);
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), view);
+
+        view["announcement"]["takes_free_jobs"] = json!(true);
+        view["status"] = json!("busy");
+        let (code, out, _) = look_up(Ok(view), &[]);
+        assert_eq!(code, NOT_AVAILABLE);
+        assert!(out.contains("price: free"), "{out}");
+
+        let none = json!({"npub": "npub1x", "name": null, "status": "no_announcement", "note": "n", "announcement": null});
+        let (code, out, _) = look_up(Ok(none), &[]);
+        assert_eq!(code, NOT_AVAILABLE);
+        assert_eq!(
+            out,
+            "seller: (no name) npub1x\nstatus: no_announcement - n\n"
+        );
+    }
+
+    #[test]
+    fn seller_that_cannot_be_read_is_an_error_not_an_answer() {
+        for answer in [Err("read incomplete".to_owned()), Ok(json!({}))] {
+            let (code, out, err) = look_up(answer, &["--json"]);
+            assert_eq!(code, RUNTIME_ERROR);
+            assert!(
+                out.is_empty() && err.contains("could not look up"),
+                "{out}{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn seller_takes_one_public_key_and_never_repeats_a_wrong_one() {
+        let parse = |args: &[&str]| {
+            parse_seller(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let hex = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let npub = "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d";
+        assert_eq!(parse(&[hex]).unwrap().seller, hex);
+        assert_eq!(parse(&[npub, "--json"]).unwrap().seller, hex);
+        assert!(parse(&[]).is_err());
+        assert!(parse(&[hex, npub]).is_err());
+        assert!(parse(&[hex, "--bogus"]).is_err());
+        assert!(!parse(&["nsec1secret"]).unwrap_err().contains("nsec1"));
     }
 
     fn drive(world: &mut Script, args: &[&str]) -> (i32, String, String) {

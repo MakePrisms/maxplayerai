@@ -43,6 +43,8 @@ mod settled_view;
 mod delivery_rpc;
 /// `list_jobs`: the jobs of this home that are still in work, from local state.
 mod job_list;
+/// `get_seller`: what one seller announces about itself now.
+mod seller_lookup;
 
 /// #574 platform-contract test that the client drops signature-invalid events at relay ingest.
 #[cfg(test)]
@@ -515,6 +517,7 @@ async fn dispatch(context: &Arc<BuyerContext>, request: Request) -> Response {
         "prepare_post_job" => preparations::start(context, id, request.params).await,
         "get_job" => get_job(context, id, request.params).await,
         "list_jobs" => job_list::list_jobs(context, id).await,
+        "get_seller" => seller_lookup::get_seller(context, id, request.params).await,
         "award" => award(context, id, request.params).await,
         "collect" => collect(context, id, request.params).await,
         "reply" => session_reply::reply(context, id, request.params).await,

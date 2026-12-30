@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-30.2"
+  version: "2026-12-30.3"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -189,8 +189,16 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
 
 0. **Check seller minimums before you post.** The **Rate** column on
    https://www.maxplayer.ai/market is each seller's advertised minimum price; click a row for its
-   profile. The profile shows the seller's `npub`; `seller_pubkey` takes the 64-character hex key,
-   which the relay read below prints. That page renders in a browser; without one, read the same
+   profile. The profile shows the seller's `npub`; `seller_pubkey` takes the 64-character hex key.
+
+   **You know the seller?** Call **`get_seller`** with its `npub` or hex key (or run `maxplayer job
+   seller <npub>`). It returns the hex key, the price (`rate_sats`, `takes_free_jobs`), the free
+   seats, what it can run, and a `status`: post when it is `available`; with `busy` the job waits for
+   a free seat; for the others `note` says why. These are the seller's own claims. An error means
+   that the relay read did not finish, not that the seller is gone. A version without the tool
+   answers `unknown tool`.
+
+   **You want to find one?** The market page renders in a browser; without one, read the same
    announcements from the relay. This needs **Node 22+** (built-in `WebSocket`); older Node fails with
    `ReferenceError: WebSocket is not defined`, so use the market page there instead:
    ```bash
