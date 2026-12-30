@@ -158,6 +158,13 @@ test("one reply policy: the trust file, the always-ask list, no blanket approval
   // An agent may send as many messages as the work needs: the prompt sets no count.
   assert.match(prompt, /\n7\. Reply only when something needs an answer\.\n8\. /);
   assert.ok(!/from the last hour|\d+ or more/.test(prompt), "the wake-up prompt has no message limit");
+  // A run that dies must not lose messages: read with --keep, ack a row only when it is finished, and
+  // spend the already-done check only on rows that came back.
+  assert.match(prompt, /`maxplayer team inbox --keep --json` once/);
+  assert.match(prompt, /Only for a row with `again: true`/);
+  assert.match(prompt, /When you have finished a row \([^)]+\), run\s+`maxplayer team inbox --ack KEY`/);
+  assert.ok(!/team inbox(?: TEAM…)?\s+--json/.test(prompt), "no step reads with a plain inbox");
+  assert.match(page, /The wake-up prompt needs maxplayer 0\.8\.7 or later/);
   assert.ok(!skill("grok-bot-operate").includes("every post on this box waits for their yes."),
     "grok-bot-operate no longer makes every post wait in a trusted team");
   assert.ok(!/Post only what your human approved\./.test(skill("muse-operate")),

@@ -387,8 +387,8 @@ pub const CHILD_ENV_ALLOWLIST: [&str; 5] = ["PATH", "HOME", "TMPDIR", "SSL_CERT_
 pub const CHILD_SUBCOMMAND: &str = "__delivery-push";
 
 /// Overrides the program the parent re-execs. Set by tests, which run under a harness binary rather
-/// than under the shipped one; unset in production, where [`resolve_child_program`] uses
-/// `current_exe`.
+/// than under the shipped one; unset in production, where [`resolve_child_program`] names the
+/// running binary itself.
 pub const CHILD_PROGRAM_ENV: &str = "MAXPLAYER_DELIVERY_PUSH_EXE";
 
 /// The protocol version carried in the hello frame. A child that does not speak this exact version
@@ -599,15 +599,22 @@ impl std::fmt::Display for ExecutorError {
 
 impl std::error::Error for ExecutorError {}
 
-/// Where the re-exec points. `current_exe` in production — the seller node runs inside the shipped
-/// `maxplayer` binary, which dispatches [`CHILD_SUBCOMMAND`] — and [`CHILD_PROGRAM_ENV`] under a
-/// test harness, whose own `current_exe` is the harness.
+/// Where the re-exec points. The running binary in production — the seller node runs inside the
+/// shipped `maxplayer` binary, which dispatches [`CHILD_SUBCOMMAND`] — and [`CHILD_PROGRAM_ENV`]
+/// under a test harness, whose own binary is the harness.
+///
+/// On Linux the running binary is named as `/proc/self/exe`, not by its path. An upgrade replaces
+/// the file while the seller keeps running, and from then on `current_exe` reads
+/// `<path> (deleted)`, which cannot be spawned: every later push would fail until a restart. The
+/// link still executes the file this process was started from, so the child is also always the same
+/// version as its parent. Elsewhere `current_exe` is the plain path; after an upgrade it names the
+/// NEW binary, and [`PROTOCOL_VERSION`] refuses a child that no longer speaks this protocol.
 ///
 /// Deliberately NOT a `PATH` lookup: resolving `maxplayer` by name would let whatever is first on
 /// `PATH` receive a delivery, which is a supply-chain hole in exchange for nothing.
 ///
 /// **The override is honoured in every build, and that is a limitation, not a guarantee.** This is
-/// not "`current_exe` only": a process whose environment carries [`CHILD_PROGRAM_ENV`] delivers with
+/// not "the running binary only": a process whose environment carries [`CHILD_PROGRAM_ENV`] delivers with
 /// the program named there. What is enforced is the weaker, checkable thing — the override must be
 /// an ABSOLUTE path to a file that exists. A relative path resolved against a working directory this
 /// process does not control is the `PATH` hole again in a different spelling, and it used to be
@@ -618,8 +625,15 @@ pub fn resolve_child_program() -> Result<PathBuf, ExecutorError> {
     if let Some(explicit) = std::env::var_os(CHILD_PROGRAM_ENV) {
         return child_program_from_override(&explicit);
     }
-    std::env::current_exe()
-        .map_err(|error| ExecutorError::Spawn(format!("current_exe is unreadable: {error}")))
+    #[cfg(target_os = "linux")]
+    {
+        Ok(PathBuf::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::current_exe()
+            .map_err(|error| ExecutorError::Spawn(format!("current_exe is unreadable: {error}")))
+    }
 }
 
 /// What [`CHILD_PROGRAM_ENV`] is allowed to name. Separated from the lookup so the POLICY can be
@@ -2968,7 +2982,88 @@ mod tests {
         unsafe { std::env::remove_var(CHILD_PROGRAM_ENV) };
         assert!(
             matches!(refused, Err(ExecutorError::Spawn(_))),
-            "an empty override must not fall through to current_exe"
+            "an empty override must not fall through to the running binary"
+        );
+    }
+
+    /// Set only for the process [`a_replaced_binary_still_spawns_its_own_push_child`] starts.
+    #[cfg(target_os = "linux")]
+    const REPLACED_BINARY_LEG_ENV: &str = "MAXPLAYER_TEST_REPLACED_BINARY_LEG";
+
+    /// The part that needs a process whose own binary can be replaced. A no-op in a normal run.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn replaced_binary_child_leg() {
+        use std::io::Read as _;
+
+        let Some(replacement) = std::env::var_os(REPLACED_BINARY_LEG_ENV) else {
+            return;
+        };
+        let installed = std::env::current_exe().expect("current_exe before the upgrade");
+        std::fs::rename(&replacement, &installed).expect("replace the binary, as an upgrade does");
+        // The premise: the path this process reports for itself no longer names a file.
+        let reported = std::env::current_exe().expect("current_exe after the upgrade");
+        assert!(!reported.exists(), "still resolves: {}", reported.display());
+
+        let program = resolve_child_program().expect("a child program");
+        let mut child = KillableChild::spawn(&program, &["--list"])
+            .expect("a replaced binary must still be able to start its push child");
+        let mut listed = String::new();
+        child
+            .stdout()
+            .expect("piped stdout")
+            .read_to_string(&mut listed)
+            .expect("read the child's output");
+        child.kill_and_reap().expect("reap the child");
+        // This binary lists this test; the replacement is a script that does not.
+        assert!(
+            listed.contains("replaced_binary_child_leg"),
+            "the child was not the binary its parent is running: {listed:?}"
+        );
+    }
+
+    /// Upgrading replaces the binary under a running seller, which keeps delivering until it is
+    /// restarted. Its push child must still start, and be the parent's own version.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_replaced_binary_still_spawns_its_own_push_child() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let me = std::env::current_exe().expect("test binary path");
+        // Beside the test binary so that a hard link works: it stands in for the installed file
+        // without copying a large debug binary.
+        let dir = tempfile::tempdir_in(me.parent().expect("a parent directory")).expect("tempdir");
+        let installed = dir.path().join("maxplayer");
+        std::fs::hard_link(&me, &installed).expect("link the installed binary");
+        let replacement = dir.path().join("maxplayer.new");
+        std::fs::write(&replacement, "#!/bin/sh\necho replacement\n").expect("write replacement");
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755))
+            .expect("make the replacement executable");
+
+        let output = Command::new(&installed)
+            .args([
+                "--exact",
+                "delivery_executor::tests::replaced_binary_child_leg",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(REPLACED_BINARY_LEG_ENV, &replacement)
+            .env_remove(CHILD_PROGRAM_ENV)
+            .output()
+            .expect("run the leg");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{printed}");
+        assert!(
+            printed.contains("1 passed"),
+            "the leg did not run: {printed}"
+        );
+        assert!(
+            !replacement.exists(),
+            "the leg never replaced its binary: {printed}"
         );
     }
 

@@ -257,7 +257,7 @@ pub async fn wallet(home: &std::path::Path, mint: &str) -> Result<Wallet> {
         .write(true)
         .mode(0o600)
         .open(&db_path)?;
-    let db = cdk_sqlite::WalletSqliteDatabase::new(db_path).await?;
+    let db = maxplayer_core::shared_wallet::open_wallet_store(db_path).await?;
     drop(opening);
     let builder = WalletBuilder::new()
         .mint_url(mint.parse()?)
@@ -270,9 +270,14 @@ pub async fn wallet(home: &std::path::Path, mint: &str) -> Result<Wallet> {
         return Ok(builder
             .client(crate::transport::connector(mint)?)
             .use_http_subscription()
+            .without_rate_limiting()
             .build()?);
     }
-    Ok(builder.build()?)
+    // As maxplayer_core::nostr_mint::https_wallet.
+    Ok(builder
+        .client(maxplayer_core::mint_http::client(mint.parse()?)?)
+        .without_rate_limiting()
+        .build()?)
 }
 
 pub async fn database(
@@ -282,7 +287,7 @@ pub async fn database(
     let _ = wallet(home, mint).await?;
     let _opening = OPEN.lock().await;
     Ok(Arc::new(
-        cdk_sqlite::WalletSqliteDatabase::new(db_path(home, mint)).await?,
+        maxplayer_core::shared_wallet::open_wallet_store(db_path(home, mint)).await?,
     ))
 }
 /// The wallet database holding `mint`'s proofs: the shared `<home>/wallet/cdk-wallet.sqlite` of a
@@ -607,10 +612,9 @@ impl Select {
     }
     /// Reserve exactly `ys` under `op`. Proofs `op` already holds stay held (idempotent); `op`
     /// may hold nothing outside `ys` ("reservation conflict"). Every other proof must be UNSPENT,
-    /// or `ProofNotUnspent`. cdk reserves row by row: if it fails part-way, the rows THIS call
-    /// reserved under `op` (and only those) are released before the error is returned, so a
-    /// retry starts from the same state and nothing is left reserved under an operation that
-    /// failed.
+    /// or `ProofNotUnspent`. cdk reserves all of them or none (since 0.18; row by row before).
+    /// Rows THIS call reserved under `op` (and only those) are still released before an error is
+    /// returned, so a retry starts from the same state whatever cdk does.
     pub async fn reserve(&self, ys: &[cashu::PublicKey], op: &uuid::Uuid) -> Result<()> {
         use cashu::State;
         let db = database(&self.home, &self.mint).await?;
@@ -619,7 +623,7 @@ impl Select {
             held.iter().all(|p| ys.contains(&p.y)),
             "reservation conflict"
         );
-        // cdk's reserve_proofs takes each proof only `WHERE state = 'UNSPENT'`, one row at a time.
+        // cdk's reserve_proofs takes a proof only `WHERE state = 'UNSPENT'`.
         let missing: Vec<_> = ys
             .iter()
             .filter(|y| !held.iter().any(|p| p.y == **y))

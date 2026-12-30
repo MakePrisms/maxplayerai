@@ -73,10 +73,6 @@ struct SellOptions {
 
 /// Entry from `cli::run` for `maxplayer seller ...`.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    #[cfg(unix)]
-    if args.first().map(String::as_str) == Some("buzz") {
-        return crate::seller_buzz::run(&args[1..], out, err);
-    }
     // Help that was asked for goes to stdout and succeeds (mirrors `cli::write_usage`): `--help`
     // must print the seller usage, not reach the parser's catch-all and be reported as an unknown
     // option (empty stdout, exit 1 — the pre-existing regression the rename never carried). Shares
@@ -377,6 +373,7 @@ fn run_sell(
             // refused at the lock never gets here). Stopped safely after the node leaves: the step
             // in progress finishes or is cancelled at its next wait with its journal intact.
             let trade = crate::trade_host::start(&trade_home, "seller");
+            crate::auto_update::start(&trade_home);
             let result = runner.run().await;
             if let Some(trade) = trade {
                 trade.shutdown("seller exiting").await;
@@ -885,7 +882,7 @@ impl SellOptions {
 fn sell_usage(w: &mut dyn Write) {
     let _ = writeln!(
         w,
-        "Usage:\n  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted] [--name <display>] [--home <dir>] [--skip-doctor]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer seller serve --agent <name> --rate-sats <n>   # hook seat (Muse, Grok Bot, Instinct or your own command): add only [agents.<name>] hook = [...] to config.toml, check it with `maxplayer seller hook test <name>`, then serve (the first serve writes [seller]; an existing seat sets [seller] agents = [\"<name>\"] instead)\n  maxplayer seller serve --agent-argv <prog> [--agent-argv <arg> ...] --rate-sats <n>   # power-user hatch\n  maxplayer seller fees [--home <dir>]   # per-job ledger: what the buyer paid / mint fee / platform fee (10%) / you keep, plus what is remitted / unremitted\n  maxplayer seller fees remit [--home <dir>] [--dry-run | --confirm]   # inspect / force the platform fee remittance the node performs automatically after each collect; dry run unless --confirm\n  maxplayer seller jobs [--home <dir>] [--limit <n>] [--json]   # each job this seat won and whether it was paid: free / paid (fee remitted?) / awaiting payment / unpaid\n  maxplayer seller drain [--home <dir>] [--no-wait | --timeout <secs>]   # finish in-flight jobs, then exit 0 (upgrade without interrupting a job)\n  maxplayer seller buzz --help   # let people in a Buzz community work with this seller in chat\n  maxplayer seller hook test <entry> [--home <dir>]   # run an [agents.<entry>] hook through ping, two job turns, close; no relay, no money\n  maxplayer seller [flags]   # deprecated alias for `maxplayer seller serve [flags]` (still works)\n\nNotes:\n  - required user choices: --agent (or --agent-argv) + --rate-sats (first run)\n  - --agent takes a built-in harness preset (claude, cursor, codex) or an [agents.<name>] entry from config.toml; Muse, Grok Bot and Instinct are not presets, they serve as hook seats (seller-hook skill)\n  - defaults: relay=wss://relay.maxplayer.ai mint=mint.minibits.cash git-remote=relay-git key=0600 auto\n  - no --key (packaged key file only)\n  - startup runs the doctor readiness gate and REFUSES to boot on a blocking failure (agent unresolvable, no mint reachable, seller key missing, relay unreachable), each with a fix hint\n  - --skip-doctor: bypass the startup readiness checks (default: checks-on; not recommended)\n  - nix is optional: a missing nix is a warning, never a refusal; when nix works where jobs run, agents use it for toolchains\n  - --unsafe-no-sandbox: serve a STRANGER-FACING surface with no working sandbox (either open surface) — this box then runs code written by strangers with no containment (waives only that one check)\n  - BOTH open surfaces are OFF by default, and they are separate: --claim-open-pool opts in to untargeted pool offers, --accept-open-targeted opts in to targeted offers from buyers you have not named\n  - with neither set and no [seller] accept_offers_only_from, this seat claims NOTHING and says so at boot\n  - --offer-backfill-secs <n>: see OPEN-POOL offers posted up to n seconds before startup (default 1200; 0 = live-only; targeted offers always backfill)\n  - automatic error reports are OFF by default; `maxplayer report auto on` makes this daemon report job failures (execution_failed, delivery_failed, no_sentinel, failed reviews, buyer rejects) and daemon errors to the maxplayer team: the error, job ids, state and price, doctor and recent log lines, redacted, never job content or prompts (at most 10 a day)\n{}",
+        "Usage:\n  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted] [--name <display>] [--home <dir>] [--skip-doctor]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer seller serve --agent <name> --rate-sats <n>   # hook seat (Muse, Grok Bot, Instinct or your own command): add only [agents.<name>] hook = [...] to config.toml, check it with `maxplayer seller hook test <name>`, then serve (the first serve writes [seller]; an existing seat sets [seller] agents = [\"<name>\"] instead)\n  maxplayer seller serve --agent-argv <prog> [--agent-argv <arg> ...] --rate-sats <n>   # power-user hatch\n  maxplayer seller fees [--home <dir>]   # per-job ledger: what the buyer paid / mint fee / platform fee (10%) / you keep, plus what is remitted / unremitted\n  maxplayer seller fees remit [--home <dir>] [--dry-run | --confirm]   # inspect / force the platform fee remittance the node performs automatically after each collect; dry run unless --confirm\n  maxplayer seller jobs [--home <dir>] [--limit <n>] [--json]   # each job this seat won and whether it was paid: free / paid (fee remitted?) / awaiting payment / unpaid\n  maxplayer seller drain [--home <dir>] [--no-wait | --timeout <secs>]   # finish in-flight jobs, then exit 0 (upgrade without interrupting a job)\n  maxplayer seller hook test <entry> [--home <dir>]   # run an [agents.<entry>] hook through ping, two job turns, close; no relay, no money\n  maxplayer seller [flags]   # deprecated alias for `maxplayer seller serve [flags]` (still works)\n\nNotes:\n  - required user choices: --agent (or --agent-argv) + --rate-sats (first run)\n  - --agent takes a built-in harness preset (claude, cursor, codex) or an [agents.<name>] entry from config.toml; Muse, Grok Bot and Instinct are not presets, they serve as hook seats (seller-hook skill)\n  - defaults: relay=wss://relay.maxplayer.ai mint=mint.minibits.cash git-remote=relay-git key=0600 auto\n  - no --key (packaged key file only)\n  - startup runs the doctor readiness gate and REFUSES to boot on a blocking failure (agent unresolvable, no mint reachable, seller key missing, relay unreachable), each with a fix hint\n  - --skip-doctor: bypass the startup readiness checks (default: checks-on; not recommended)\n  - nix is optional: a missing nix is a warning, never a refusal; when nix works where jobs run, agents use it for toolchains\n  - --unsafe-no-sandbox: serve a STRANGER-FACING surface with no working sandbox (either open surface) — this box then runs code written by strangers with no containment (waives only that one check)\n  - BOTH open surfaces are OFF by default, and they are separate: --claim-open-pool opts in to untargeted pool offers, --accept-open-targeted opts in to targeted offers from buyers you have not named\n  - with neither set and no [seller] accept_offers_only_from, this seat claims NOTHING and says so at boot\n  - --offer-backfill-secs <n>: see OPEN-POOL offers posted up to n seconds before startup (default 1200; 0 = live-only; targeted offers always backfill)\n  - automatic error reports are OFF by default; `maxplayer report auto on` makes this daemon report job failures (execution_failed, delivery_failed, no_sentinel, failed reviews, buyer rejects) and daemon errors to the maxplayer team: the error, job ids, state and price, doctor and recent log lines, redacted, never job content or prompts (at most 10 a day)\n{}",
         crate::skill::docs_pointer_line()
     );
 }
@@ -925,13 +922,14 @@ mod tests {
     // #447/#595 root bug was a money string nothing checked, which let the copy drift from the mint
     // the code ships (this help had already drifted from its SELLER-QUICKSTART.md mirror).
     // The docs pointer on the seller first-run path. A seller never registers `maxplayer mcp`, so the
-    // handshake text — until now the binary's only route to https://www.maxplayer.ai/skill.md — never
-    // reaches the operator configuring a new seat. Asserted against the ONE shared constant, never a
-    // copied URL. Uses the raw-argv hatch so no adapter has to be on PATH; the pointer is about the
+    // handshake text — until now the binary's only route to the docs — never
+    // reaches the operator configuring a new seat. Asserted against the ONE shared line, never a
+    // copy of it. Uses the raw-argv hatch so no adapter has to be on PATH; the pointer is about the
     // seat being NEW, not about which harness it runs.
     #[test]
     fn first_run_writes_seller_and_points_at_the_docs_once() {
-        let url = crate::skill::SKILL_URL;
+        let pointer = crate::skill::docs_pointer_line();
+        let pointer = pointer.as_str();
         let root = std::env::temp_dir().join(format!(
             "maxplayer-first-run-docs-{}-{}",
             std::process::id(),
@@ -967,7 +965,7 @@ mod tests {
             "first run writes the seat:\n{first}"
         );
         assert!(
-            first.contains(url),
+            first.contains(pointer),
             "first run must point at the docs:\n{first}"
         );
 
@@ -984,7 +982,7 @@ mod tests {
             });
         let relaunch = String::from_utf8_lossy(&err);
         assert!(
-            !relaunch.contains(url),
+            !relaunch.contains(pointer),
             "a relaunch does not repeat the pointer:\n{relaunch}"
         );
 
@@ -993,7 +991,7 @@ mod tests {
         sell_usage(&mut usage);
         let usage = String::from_utf8_lossy(&usage);
         assert!(
-            usage.contains(url),
+            usage.contains(pointer),
             "`seller --help` must point at the docs:\n{usage}"
         );
         let _ = std::fs::remove_dir_all(&root);

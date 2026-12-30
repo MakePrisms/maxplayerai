@@ -6,7 +6,7 @@
 //! nothing does yet (#314). So the local state cannot tell a token the payee redeemed from one it
 //! never collected. This listing asks the mint (NUT-07 `checkstate`) and reports per token.
 //!
-//! **Tokens.** cdk 0.17.2 writes one `Outgoing` transaction per completed send, and its `ys` are
+//! **Tokens.** cdk writes one `Outgoing` transaction per completed send, and its `ys` are
 //! exactly the proofs put in that token (`send/saga/mod.rs`: `add_transaction` in `confirm`, for the
 //! swapped and the exact-proof send alike). So a `PENDING_SPENT` proof is grouped with the other
 //! proofs listed in the same outgoing transaction; that transaction gives the token's date, its send
@@ -19,7 +19,7 @@
 //! store, whose open runs migrations), two `SELECT`s read the `proof` and `transactions` rows, and
 //! NUT-07 requests change nothing at the mint. No proof state is finalised (that is #314), no saga is
 //! touched, and a missing database is an empty listing, never a new file. The column encodings
-//! are cdk-sql-common 0.17.2's (`add_transaction`, `update_proofs`); the tests write rows through
+//! are cdk-sql-common 0.18.8's (`add_transaction`, `update_proofs`); the tests write rows through
 //! cdk's own store and read them here, so a cdk bump that changes them fails the tests.
 //!
 //! **Never a guess.** A proof's state comes only from the mint's own answer for that proof's `Y`.
@@ -38,11 +38,12 @@ use std::time::Duration;
 use cashu::{MintUrl, PublicKey, State};
 use cdk::nuts::CheckStateRequest;
 use cdk::wallet::types::TransactionDirection;
-use cdk::wallet::{HttpClient, MintConnector};
+use cdk::wallet::MintConnector;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use crate::mint_http::MintHttpClient;
 use crate::wallet_ops::{WalletOpsError, normalize_mint_url};
 
 /// Most `Y`s in one NUT-07 request. NUT-07 sets no limit and mints cap request sizes differently,
@@ -203,7 +204,7 @@ pub trait StateSource: Send + Sync {
 /// proofs read `unknown`.
 #[derive(Default)]
 pub struct MintCheckState {
-    clients: Mutex<HashMap<String, Arc<HttpClient>>>,
+    clients: Mutex<HashMap<String, Arc<MintHttpClient>>>,
 }
 
 impl MintCheckState {
@@ -211,15 +212,19 @@ impl MintCheckState {
         Self::default()
     }
 
-    fn client(&self, mint_url: &MintUrl) -> Arc<HttpClient> {
+    fn client(&self, mint_url: &MintUrl) -> Result<Arc<MintHttpClient>, String> {
         let mut clients = self
             .clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clients
-            .entry(mint_url.to_string())
-            .or_insert_with(|| Arc::new(HttpClient::new(mint_url.clone(), None)))
-            .clone()
+        if let Some(client) = clients.get(&mint_url.to_string()) {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(
+            crate::mint_http::client(mint_url.clone()).map_err(|error| error.to_string())?,
+        );
+        clients.insert(mint_url.to_string(), client.clone());
+        Ok(client)
     }
 }
 
@@ -229,7 +234,7 @@ impl StateSource for MintCheckState {
             if crate::mint_wire::is_nostr_scheme(&mint_url.to_string()) {
                 return Err("nostr:// mint: not checked by this listing".to_owned());
             }
-            let client = self.client(mint_url);
+            let client = self.client(mint_url)?;
             match tokio::time::timeout(
                 CHECKSTATE_REQUEST_TIMEOUT,
                 client.post_check_state(CheckStateRequest { ys }),
@@ -369,11 +374,28 @@ fn read_wallet(
         return Ok(WalletRows::default());
     }
 
+    // The `status` column came with cdk 0.18. This read never migrates, so a wallet no 0.18 build has
+    // opened yet lacks it; every row there is a completed send. `Failed` rows go last: a send that
+    // failed after its row was written can share a proof with the send that then used it, and the
+    // first row listing a proof wins.
+    let has_status: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('transactions') WHERE name = 'status')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(read)?;
+    let order = if has_status {
+        " ORDER BY status = 'failed'"
+    } else {
+        ""
+    };
     let mut sent = Vec::new();
     let mut statement = conn
-        .prepare(
-            "SELECT id, ys, timestamp, metadata, saga_id FROM transactions WHERE direction = ?1",
-        )
+        .prepare(&format!(
+            "SELECT id, ys, timestamp, metadata, saga_id FROM transactions \
+             WHERE direction = ?1{order}"
+        ))
         .map_err(read)?;
     let mut rows = statement
         .query([TransactionDirection::Outgoing.to_string()])
@@ -429,7 +451,8 @@ async fn pending_report(
     let mut token_of_y: HashMap<PublicKey, usize> = HashMap::new();
     for (index, transaction) in sent.iter().enumerate() {
         for y in &transaction.ys {
-            // cdk lists each sent proof in one transaction; should two list it, the first wins.
+            // cdk lists each sent proof in one live transaction; should two list it, the first wins
+            // (failed sends are read last).
             token_of_y.entry(*y).or_insert(index);
         }
     }

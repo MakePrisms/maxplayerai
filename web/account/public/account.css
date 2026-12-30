@@ -147,6 +147,9 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .team-plus:disabled { opacity: .45; cursor: default; }
 .create-team { width: min(390px, 94vw); padding: 24px; border: 1px solid var(--edge2); border-radius: 22px; background: var(--panel); color: var(--ink); }
 .create-team::backdrop { background: rgba(0, 0, 0, .65); }
+.attach-options[open] { display: grid; gap: 10px; }
+.attach-options .btn, .share-offer .btn { min-height: 44px; }
+.share-offer { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; padding: 8px; border-radius: 18px; background: var(--panel); }
 .create-team form { display: grid; gap: 12px; }
 .create-team .row { justify-content: flex-end; flex-wrap: wrap; }
 .side-title { margin: 0 6px; font-size: 13.5px; font-weight: 500; line-height: 1.2; letter-spacing: 0.02em; text-transform: uppercase; color: var(--mut); }
@@ -159,7 +162,7 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--rosso); flex: none; }
 /* The header and composer float over the messages, which scroll under them. chat.ts keeps --composer-h
    at the composer's real height (a long draft, waiting files), so the last message always clears it,
-   and --conn-h at the disconnected banner's, so the first one clears that. */
+   and --conn-h at the notices', so the first one clears that. */
 .room { --head-h: 76px; --composer-h: 82px; --conn-h: 0px; --room-h: calc(var(--chat-height, 100dvh) - var(--nav) - 32px); position: relative; display: flex; flex-direction: column; min-height: 0; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
 .room::before, .room::after { content: ""; position: absolute; z-index: 1; left: 0; right: 0; pointer-events: none; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .room::before { top: 0; height: calc(var(--head-h) + 14px); background: linear-gradient(rgba(16, 16, 16, 0.85), rgba(16, 16, 16, 0.6)); -webkit-mask-image: linear-gradient(#000 calc(100% - 32px), transparent); mask-image: linear-gradient(#000 calc(100% - 32px), transparent); }
@@ -212,7 +215,9 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 }
 .invite-members-box .connect-card .row { display: flex; flex-wrap: wrap; gap: 8px; }
 .members-list li { padding: 5px 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); box-shadow: inset 0 0 0 1px var(--edge); color: var(--ink2); font-size: 14px; }
-.conn { position: absolute; z-index: 2; top: var(--head-h); left: 18px; right: 18px; margin: 0; padding: 8px 12px; border-radius: 12px; background: rgba(51, 41, 24, 0.94); box-shadow: inset 0 0 0 1px rgba(255, 176, 32, 0.3); color: #ffd9a0; font-size: 14px; }
+.room-notices { position: absolute; z-index: 2; top: var(--head-h); left: 18px; right: 18px; pointer-events: none; }
+.room-notices > * { pointer-events: auto; }
+.conn { margin: 0; padding: 8px 12px; border-radius: 12px; background: rgba(51, 41, 24, 0.94); box-shadow: inset 0 0 0 1px rgba(255, 176, 32, 0.3); color: #ffd9a0; font-size: 14px; }
 .messages { flex: 1; overflow-y: auto; padding: calc(var(--head-h) + var(--conn-h) + 8px) 18px calc(var(--composer-h) + 6px); scroll-padding: calc(var(--head-h) + var(--conn-h) + 14px) 0 calc(var(--composer-h) + 14px); display: flex; flex-direction: column; gap: 14px; min-height: 0; }
 .messages .older { align-self: center; }
 .empty { margin: auto; text-align: center; color: var(--mut); }
@@ -491,6 +496,11 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 }
 
 /* Installation and version changes are chat-only, outside the scrolling conversation. */
+.install-tip { display: flex; margin: auto; max-width: 360px; border-radius: 16px; background: var(--panel); box-shadow: var(--glass-edge); }
+.conn:not([hidden]) + .install-tip, .room:has(.composer :focus) .install-tip { display: none; }
+.install-tip button { display: flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; background: none; border: none; color: var(--ink2); font-size: 22px; cursor: pointer; }
+.install-tip button:first-child { flex: 1; justify-content: start; gap: 10px; padding: 6px 10px; color: var(--giallo); font-size: 15px; font-weight: 550; text-align: left; }
+.install-tip img { border-radius: 7px; }
 .install-guide, .chat-update { background: var(--panel); color: var(--ink); border: 1px solid var(--edge2); border-radius: 20px; box-shadow: 0 12px 40px #0006; }
 .install-guide { width: min(400px, 92vw); padding: clamp(16px, 5vw, 24px); font-size: 15px; line-height: 1.45; }
 .install-guide::backdrop { background: #000a; }
@@ -531,8 +541,8 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
   .home-entry .entry-line .btn { padding: 0 14px; font-size: 14px; }
 }
 
-/* Reserve space below the floating header. Connection errors take priority. */
-.push-nudge { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; margin: var(--head-h) 14px 0; padding: 6px 12px; border-radius: 14px; background: var(--panel); color: var(--ink2); font-size: 14px; line-height: 1.35; }
+/* The shared notice bar reserves space for one notice at a time. */
+.push-nudge { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-radius: 14px; background: var(--panel); color: var(--ink2); font-size: 14px; line-height: 1.35; }
 .push-nudge span { flex: 1; }
 .push-nudge .btn.sm { padding-inline: 12px; font-size: 14px; color: var(--giallo); }
 .push-nudge button { flex: none; }
@@ -541,8 +551,9 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
   .push-nudge .btn.sm { grid-column: 1; justify-self: start; }
   .push-nudge .push-close { grid-column: 2; grid-row: 1; }
 }
-.conn:not([hidden]) + .push-nudge { display: none; }
-.conn[hidden] + .push-nudge:not([hidden]) + .messages { padding-top: 8px; scroll-padding-top: 14px; }
+.conn:not([hidden]) ~ .push-nudge,
+.install-tip:not([hidden]) ~ .push-nudge,
+.room:has(.composer :focus) .push-nudge { display: none; }
 .push-button::before, #push-title::before {
   content: ""; flex: none; width: 20px; height: 20px; background: currentColor;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9a6 6 0 0 0-12 0c0 5-2.5 5-2.5 8h17C20.5 14 18 14 18 9ZM10 20a2.5 2.5 0 0 0 4 0M12 2v1'/%3E%3C/svg%3E") center / contain no-repeat;

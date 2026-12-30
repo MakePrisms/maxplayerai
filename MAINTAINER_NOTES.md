@@ -11,6 +11,59 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc11
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17. The CDK wallet and mint databases get new migrations; 0.8.6 still
+  opens them (checked with 0.18.8).
+- Client changes since rc10: CDK 0.17.2 to 0.18.9 (#1737), the mint's release build with a CI
+  check for it (#1768), and automatic updates for homes that only use teams (#1767).
+- Still to test by hand before stable: spec tests 16 and 20 of `docs/specs/versioned-docs.md` (see
+  rc10).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
+## v0.8.7-rc10
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc9: `maxplayer skill show` (#1763) and the MCP tool `skill_show` (#1764).
+  Design: `docs/specs/versioned-docs.md`.
+- To test by hand before stable: give a new agent a task that needs the docs, once with a shell and
+  once with MCP only, and see if it reads the docs from maxplayer or from the website (spec tests 16
+  and 20).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
+## v0.8.7-rc9
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc8: Buzz connector removed (#1759), `maxplayer update` (#1753), automatic
+  updates (#1757). `maxplayer update` only installs stable releases, so an update from a real
+  GitHub release to 0.8.7 can be tested only after stable 0.8.7 is out.
+- The website part of #1759 went live with the merge. Its two Vercel variables are deleted.
+- Relay: no deploy needed for this release. #1754 is a CI check only.
+- For the stable notes: leave the Buzz connector out of the highlights. No stable release had it.
+
+## v0.8.7-rc8
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc7: team inbox `--keep` and `--ack` (#1743), seller push after an upgrade
+  (#1744), buyer log writes (#1630). #1744 was not tested with a live seller upgraded during a job.
+- Relay: `relay-v38` on the same commit carries message previews in chat notifications (#1750). It
+  adds migration 100037 (one new column on `web_push_devices`, default off). Rehearse it as
+  `docs/DEPLOYMENT.md` describes, then run `maxplayer-deploy relay-v38 --migrations-rehearsed`.
+  The client upgrade does not need this deploy.
+- The skill pages can tell agents to use `--keep` only after a release has it.
+
 ## v0.8.7-rc7
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and

@@ -1,4 +1,4 @@
-//! Journal-before-effect raw swaps. Explicit empty-preimage HTLC refunds (CDK 0.17.2).
+//! Journal-before-effect raw swaps. Explicit empty-preimage HTLC refunds (CDK 0.18.8).
 use crate::{
     fee, gross,
     journal::Journal,
@@ -9,6 +9,7 @@ use cashu::nuts::nut00::ProofsMethods;
 use cashu::{nuts::*, secret::Secret};
 use cdk::{amount::SplitTarget, cdk_database::WalletDatabase};
 use cdk_common::wallet::ProofInfo;
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,7 +91,7 @@ pub const ABANDON_GRACE_SECONDS: u64 = 3 * RPC_TIMEOUT_SECONDS;
 
 /// A Cashu NUT error from the mint: HTTP 400 whose body is a JSON object with a
 /// numeric `code` and a string `detail` (NUT-00 error response). Parsing proves only
-/// that the mint answered with a NUT body: cdk 0.17.2 answers HTTP 400 + NUT body for
+/// that the mint answered with a NUT body: cdk 0.18.8 answers HTTP 400 + NUT body for
 /// EVERY error, including transient ones (`50000` for Internal/Database/DHKE/
 /// ConcurrentUpdate and its fallback). Only [`MintRefusal::definitive`] codes may be
 /// treated as "the mint processed and refused this request".
@@ -136,9 +137,10 @@ impl MintRefusal {
         ))
     }
     /// NUT codes meaning the mint verified this request and rejected it without
-    /// executing it. A strict SUBSET of cdk-common 0.17.2 `Error::is_definitive_failure`
-    /// for the errors a swap can return; do not "complete the mirror" (11003 and the
-    /// auth codes are deliberately left out). Everything else stays ambiguous: `50000` (cdk's
+    /// executing it. NOT a mirror of cdk-common's `Error::is_definitive_failure`: 11003 and the
+    /// auth codes are deliberately left out, and 11001 is in although cdk 0.18 stopped
+    /// counting it (it may answer a swap of ours that already landed). That is safe here because a
+    /// refusal is only believed after NUT-09 restore and NUT-07 say nothing ran. Everything else stays ambiguous: `50000` (cdk's
     /// transient catch-all), 11002 TokenPending, 11004 OutputsPending, 11003 (our
     /// outputs are already signed: evidence that the swap landed), auth/rate-limit
     /// codes and every unknown code.
@@ -241,7 +243,7 @@ pub async fn plan_excluding(
     crate::wallet::bounded_for(mint, w.refresh_keysets())
         .await
         .context("CDK wallet request not answered")??;
-    let k = crate::wallet::bounded_for(mint, w.fetch_active_keyset())
+    let k = crate::wallet::bounded_for(mint, w.lowest_fee_active_keyset())
         .await
         .context("CDK wallet request not answered")??;
     let (gross, claim_fee) = gross(net, k.input_fee_ppk)?;
@@ -518,7 +520,7 @@ async fn redeem_inner(
         crate::wallet::bounded_for(mint, w.refresh_keysets())
             .await
             .context("CDK wallet request not answered")??;
-        let k = crate::wallet::bounded_for(mint, w.fetch_active_keyset())
+        let k = crate::wallet::bounded_for(mint, w.lowest_fee_active_keyset())
             .await
             .context("CDK wallet request not answered")??;
         let f = crate::wallet::bounded_for(mint, w.get_keyset_fees_and_amounts_by_id(k.id))
@@ -799,7 +801,7 @@ pub async fn validate(
             == ppk,
         "fee schedule changed"
     );
-    let expected: cashu::nuts::nut10::Secret = c.clone().into();
+    let expected: cashu::nuts::nut10::Secret = c.clone().try_into()?;
     let exp = expected.secret_data();
     let mut ys = HashSet::new();
     for proof in p {
@@ -1219,7 +1221,7 @@ mod refusal_tests {
         for code in [11001, 11005, 12001, 12002, 12003] {
             assert!(MintRefusal::new(code, "x").definitive(), "{code}");
         }
-        // cdk 0.17.2: Internal/Database/DHKE/ConcurrentUpdate/fallback -> 50000.
+        // cdk 0.18.8: Internal/Database/DHKE/ConcurrentUpdate/fallback -> 50000.
         for code in [50000, 11002, 11003, 11004, 31004, 20005, 0, 1, 99999] {
             assert!(
                 !MintRefusal::new(code, "x").definitive(),

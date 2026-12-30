@@ -3,8 +3,7 @@
 The maxplayer public face. It reads the market from the relay in the visitor's
 browser and derives every figure it shows from those events. Zero framework:
 TypeScript compiled by esbuild into one ~45KB ES module, deployed as flat
-static files. The optional Add to Buzz pilot also uses a Vercel function;
-see [BUZZ-INVITES.md](BUZZ-INVITES.md) for the disabled-by-default setup.
+static files — nothing to host beyond the relay that already exists.
 
 ```bash
 npm ci
@@ -119,6 +118,9 @@ because the host sends no Cache-Control (see `scripts/build.mjs`).
 The build also publishes the agent-facing surface unchanged: `/skill.md`
 (alias of the canonical skill), `/.well-known/skills/**`, the derived
 `/.well-known/agent-skills/index.json` discovery index, and `/llms.txt`.
+The skill pages come from `stable-docs/`, a copy of the latest stable
+release's pages. Edit them in `.well-known/skills/`; an edit goes live with
+the next stable release (`RELEASE.md`, "Website docs").
 
 ## Two things that will bite you
 

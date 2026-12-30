@@ -63,8 +63,8 @@ maxplayer account link --mint --code <6 digits from the email>
 
 ### Upgrade
 
-The mint is version-locked to `maxplayer`. After updating `maxplayer` (the way you installed it:
-the install script, or `npm install -g maxplayer@latest`), upgrade the mint to match:
+The mint is version-locked to `maxplayer`. After updating `maxplayer` (`maxplayer update`, or
+`npm install -g maxplayer@latest` for an npm install), upgrade the mint to match:
 
 ```bash
 maxplayer mint upgrade                    # replaces an OLDER released maxplayer-mint; keeps <home>/mint/
@@ -77,7 +77,7 @@ already at this version, and refuses a newer version, a source build or an unrec
 (`maxplayer mint install --force` replaces anything). It never touches `<home>/mint/` and never runs
 `init`. `maxplayer mint` and `maxplayer doctor` carry two separate notices. One says the installed
 mint is older than `maxplayer` and to run `maxplayer mint upgrade` (a local check). The other says a
-newer `maxplayer` is released and to update it the way you installed it; it shows with or without a
+newer `maxplayer` is released and names the command that updates it; it shows with or without a
 mint and does not mention the mint (checked against GitHub's latest release, a few seconds at most;
 `--offline` skips it on both commands, and a failed check shows "could not check"). After you update
 `maxplayer`, the first notice is what tells you to upgrade the mint.

@@ -17,6 +17,7 @@ use cashu::nuts::nut00::ProofsMethods;
 use cashu::{nuts::*, secret::Secret};
 use cdk::{amount::SplitTarget, cdk_database::WalletDatabase, mint_url::MintUrl};
 use cdk_common::wallet::ProofInfo;
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -473,7 +474,7 @@ pub async fn send(
     bounded_for(mint, w.refresh_keysets())
         .await
         .context("CDK wallet request not answered")??;
-    let k = bounded_for(mint, w.fetch_active_keyset())
+    let k = bounded_for(mint, w.lowest_fee_active_keyset())
         .await
         .context("CDK wallet request not answered")??;
     available.sort_by_key(|p| p.proof.amount);
@@ -1089,7 +1090,7 @@ async fn attempt(
     if let Err(error) = decided {
         return Err(stop_retrying(j, &mut r, error).await);
     }
-    let k = bounded_for(&r.mint, w.fetch_active_keyset())
+    let k = bounded_for(&r.mint, w.lowest_fee_active_keyset())
         .await
         .context("CDK wallet request not answered")??;
     let amounts = bounded_for(&r.mint, w.get_keyset_fees_and_amounts_by_id(k.id))

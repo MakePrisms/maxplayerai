@@ -108,6 +108,14 @@ jobs:
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
           echo "Platforms: $platforms"
 
+      # The website serves web/app/stable-docs, a copy of the latest stable release's skill pages.
+      # A page that changed after the copy was made would ship in this release and stay off the site.
+      # Every job that builds or publishes needs `plan`, so this stops the release before any of them.
+      # Stable tags only: at any other commit the source pages are ahead of the copy.
+      - name: The website's docs copy matches this release
+        if: github.event_name == 'push' && github.ref_type == 'tag' && steps.plan.outputs.prerelease == 'false'
+        run: node web/app/scripts/stable-docs.mjs --check
+
   build:
     name: Build ${{ matrix.platform }}
     needs: plan

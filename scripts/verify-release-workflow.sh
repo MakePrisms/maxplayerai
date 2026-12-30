@@ -94,6 +94,13 @@ grep -qF -- "$surface_verifier" "$WORKFLOW" \
 [ -x "$surface_verifier" ] \
     || die "$WORKFLOW runs $surface_verifier, which is missing or not executable"
 
+# The website serves a copy of the stable release's skill pages. Without this step a release can ship
+# pages that the site does not have, and nothing else notices.
+grep -qF -- 'node web/app/scripts/stable-docs.mjs --check' "$WORKFLOW" \
+    || die "$WORKFLOW does not run web/app/scripts/stable-docs.mjs --check — a stale docs copy would be released unnoticed"
+[ -f web/app/scripts/stable-docs.mjs ] \
+    || die "$WORKFLOW runs web/app/scripts/stable-docs.mjs, which is missing"
+
 # The publish job's own helpers. Missing or not executable, the publish job would fail at the tag,
 # after the release exists.
 for helper in scripts/npm-publish-once.sh scripts/wait-npm-published.sh; do

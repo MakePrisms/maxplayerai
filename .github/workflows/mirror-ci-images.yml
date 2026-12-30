@@ -1,0 +1,91 @@
+name: Mirror CI images
+
+# Copies the Docker Official Postgres image that ci.yml's `maxplayer-registration` job runs against
+# into this organisation's GHCR. Public registries meter anonymous pulls per IP address, and
+# GitHub-hosted runners share addresses, so pulling from them directly fails at random ("Data limit
+# exceeded" from ECR Public, token throttling from Docker Hub). CI pulls this copy with its own
+# GITHUB_TOKEN instead.
+#
+# The version is pinned in ONE place, the image tag in ci.yml, and this workflow reads it from there.
+# Pushing a new tag on a branch publishes that version. The CI job waits for it, and prints what to
+# do if it does not arrive. A published version is never overwritten.
+# linux/amd64 only: that is what the CI job runs on.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths: ['.github/workflows/ci.yml', '.github/workflows/mirror-ci-images.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-ci-images
+  cancel-in-progress: false
+
+jobs:
+  postgres:
+    name: Mirror postgres
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/makeprisms/ci-postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned version from ci.yml
+        run: |
+          set -euo pipefail
+          version="$(sed -nE "s|^ *POSTGRES_IMAGE: $IMAGE:([0-9]+\.[0-9]+)\$|\1|p" .github/workflows/ci.yml)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "ci.yml must use $IMAGE:<major>.<minor> exactly once; found '$version'" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+
+      - name: Check whether this version is already published
+        id: existing
+        run: |
+          if docker manifest inspect "$IMAGE:$VERSION" > /dev/null; then
+            echo "$IMAGE:$VERSION is already published; nothing to copy"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # All three serve the same Docker Official Image.
+      - name: Pull from the first source that answers
+        if: steps.existing.outputs.found != 'true'
+        run: |
+          set -euo pipefail
+          for source in \
+            "mirror.gcr.io/library/postgres:$VERSION" \
+            "public.ecr.aws/docker/library/postgres:$VERSION" \
+            "docker.io/library/postgres:$VERSION"
+          do
+            if docker pull --platform linux/amd64 "$source"; then
+              docker tag "$source" "$IMAGE:$VERSION"
+              docker image inspect --format 'source: {{join .RepoDigests " "}}' "$source" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning::could not pull $source"
+          done
+          echo "no source served postgres:$VERSION" >&2
+          exit 1
+
+      - name: Check the version
+        if: steps.existing.outputs.found != 'true'
+        run: docker run --rm "$IMAGE:$VERSION" postgres --version | grep -F "postgres (PostgreSQL) $VERSION "
+
+      - name: Push to GHCR
+        if: steps.existing.outputs.found != 'true'
+        run: docker push "$IMAGE:$VERSION"

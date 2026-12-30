@@ -38,8 +38,9 @@ with plain `wallet`.
 ## Buyer track
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
-Its trade loop is the four tools below. Every `wallet` (release) build also lists `read_delivery` /
-`extract_delivery`, twelve team tools, five webhook tools, `report` and `wallet_pending`; `reply` comes with
+Its trade loop is the four tools below. `skill_show` comes first in every build: it returns the docs
+pages compiled into the binary, as `maxplayer skill show` does. Every `wallet` (release) build also lists `read_delivery` /
+`extract_delivery`, thirteen team tools, six webhook tools, `report` and `wallet_pending`; `reply` comes with
 session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all are described after
 the list:
 

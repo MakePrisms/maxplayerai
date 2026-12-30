@@ -800,7 +800,7 @@ fn runsc_gate_opens_only_with_overlay2_none() {
 
 /// The fix a human can act on without reading code: the one-liner with the seat's own binary path
 /// and its other args, the heartbeat re-check (and the restart when the heartbeat is off), doctor,
-/// and the troubleshooting guide (site + GitHub).
+/// and the troubleshooting guide.
 #[test]
 fn runsc_fix_names_the_one_liner_the_recheck_and_the_guide() {
     let RunscOverlayGate::Closed { fix, .. } =
@@ -825,8 +825,7 @@ fn runsc_fix_names_the_one_liner_the_recheck_and_the_guide() {
         "{fix}"
     );
     assert!(fix.contains("maxplayer doctor"), "{fix}");
-    assert!(fix.contains(RUNSC_GUIDE_GITHUB_URL), "{fix}");
-    assert!(fix.contains(RUNSC_GUIDE_URL), "{fix}");
+    assert!(fix.contains(RUNSC_GUIDE_COMMAND), "{fix}");
     assert!(fix.contains(RUNSC_GUIDE_HEADING), "{fix}");
     assert!(
         !fix.contains('`'),
@@ -938,34 +937,15 @@ fn runsc_fix_command_pastes_into_bash_with_the_exact_argv() {
     }
 }
 
-/// The guide section the fix links to exists under the exact heading, and the GitHub anchor is that
-/// heading's slug — so a renamed heading fails here instead of shipping a dead link in a binary.
+/// The guide section the fix names exists under the exact heading, so a renamed heading fails here
+/// instead of sending an operator to a section that is not there.
 #[test]
-fn runsc_guide_heading_exists_and_matches_the_github_anchor() {
+fn runsc_guide_heading_exists() {
     let guide = include_str!("../../../../web/app/.well-known/skills/debug-selling/skill.md");
     let heading = format!("## {RUNSC_GUIDE_HEADING}");
     assert!(
         guide.lines().any(|line| line == heading),
         "debug-selling guide lacks `{heading}`"
-    );
-    let slug: String = RUNSC_GUIDE_HEADING
-        .to_lowercase()
-        .chars()
-        .filter_map(|c| match c {
-            ' ' => Some('-'),
-            c if c.is_ascii_alphanumeric() || c == '-' => Some(c),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        RUNSC_GUIDE_GITHUB_URL,
-        format!(
-            "https://github.com/MakePrisms/maxplayerai/blob/main/web/app/.well-known/skills/debug-selling/skill.md#{slug}"
-        )
-    );
-    assert_eq!(
-        RUNSC_GUIDE_URL,
-        "https://www.maxplayer.ai/.well-known/skills/debug-selling/skill.md"
     );
 }
 

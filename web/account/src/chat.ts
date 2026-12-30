@@ -38,12 +38,12 @@ import {
   type TeamEntry,
 } from "./teams.ts";
 
-const DISCONNECTED = "Disconnected. Reconnecting…";
+const DISCONNECTED = "Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
   push?: (ctx: PushContext) => Pick<ChatPush, "guide" | "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
-  install?: HTMLButtonElement;
+  install?: { button: HTMLButtonElement; tip?: HTMLElement };
   doc: Document;
   root: HTMLElement;
   location: { hash: string; pathname: string; search: string };
@@ -226,7 +226,6 @@ export class ChatPage {
   private room: Room | null = null;
   private stateLine: HTMLElement | null = null;
   private connState: ConnState = "connecting";
-  private disconnectTimer: unknown = null;
   private recomputeTimer: unknown = null;
   private profileTimer: unknown = null;
   private leaving = false;
@@ -409,11 +408,9 @@ export class ChatPage {
     }
     if (s === "not-member") hintChat(this.env.doc, false);
     if (back && this.room) void this.loadRoster(this.room.channel);
-    // One grace period per outage, including the initial connection. Retries don't restart it.
-    if (s === "connecting" || s === "offline") {
-      return this.startDisconnectGrace();
-    }
-    this.cancelDisconnectGrace();
+    // Keep the first connection quiet and leave the outage status in place during retries.
+    if (s === "connecting") return;
+    if (s === "offline") return this.warnIfDisconnected();
     if (this.stateLine) {
       this.stateLine.hidden = true;
       this.stateLine.textContent = "";
@@ -924,7 +921,8 @@ export class ChatPage {
   private layout(): void {
     clear(this.env.root);
     this.env.root.className = "chat-root";
-    const bar = this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    const bar = this.el("div", { class: "room-notices" }, this.stateLine, this.env.install?.tip, this.push?.guide);
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
@@ -941,7 +939,7 @@ export class ChatPage {
     let width = this.list.clientWidth, height = this.list.clientHeight, banner = 0;
     if (typeof ResizeObserver !== "undefined") {
       this.feedResize = new ResizeObserver(() => {
-        // The composer and the disconnected banner float over the feed: its padding follows their heights (account.css).
+        // The composer and the notices float over the feed: its padding follows their heights (account.css).
         this.roomEl.style.setProperty("--composer-h", this.composer.offsetHeight + "px");
         const grown = bar.offsetHeight - banner;
         banner += grown;
@@ -965,7 +963,7 @@ export class ChatPage {
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
     this.composer = this.el("div", { class: "composer" });
-    this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.push?.guide, this.list, this.composer);
+    this.roomEl = this.el("section", { class: "room" }, this.header, bar, this.list, this.composer);
     this.feedResize?.observe(this.composer, { box: "border-box" });
     this.feedResize?.observe(bar, { box: "border-box" });
     // Files dropped anywhere on the open team wait as chips above the box (§3.1).
@@ -991,7 +989,7 @@ export class ChatPage {
     this.roomEl.addEventListener("pointerdown", acknowledge);
     this.roomEl.addEventListener("keydown", acknowledge);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install,
+      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install?.button,
         this.el("a", { class: "picker-account btn sm", href: "/account" }, "My account")),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
@@ -999,34 +997,22 @@ export class ChatPage {
     this.renderRoom();
   }
 
-  private cancelDisconnectGrace(): void {
-    this.env.timers.clearTimeout(this.disconnectTimer);
-    this.disconnectTimer = null;
-  }
-
-  private startDisconnectGrace(): void {
-    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
-    if (this.disconnectTimer === null) {
-      this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
-    }
-  }
-
-  // A suspended PWA can wake with an expired timer and a long socket retry delay.
+  // A suspended PWA can wake with a long socket retry delay.
   private onVisibility = (): void => {
     if (this.stopped || (this.connState !== "connecting" && this.connState !== "offline")) return;
     if (this.env.doc.visibilityState === "hidden") {
-      this.cancelDisconnectGrace();
       if (this.stateLine?.textContent === DISCONNECTED) {
         this.stateLine.hidden = true;
         this.stateLine.textContent = "";
       }
       return;
     }
-    this.startDisconnectGrace();
+    this.warnIfDisconnected();
     if (this.connState === "offline") this.conn?.retryNow();
   };
 
   private warnIfDisconnected(): void {
+    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
     const line = this.stateLine;
     if (!line || !line.hidden || (this.connState !== "connecting" && this.connState !== "offline")) return;
     line.textContent = DISCONNECTED;
@@ -1124,7 +1110,8 @@ export class ChatPage {
     if (result === "wait") {
       if (ready()) return this.openPush(team, target.generation);
       this.pendingPush = { team, generation: target.generation };
-      this.closeRoom("Reconnect to open this message.");
+      // Keep the current room and draft (or the initial loading frame) in place.
+      // The connection banner already covers prolonged outages.
       return true;
     }
     this.pendingPush = undefined;
@@ -1253,6 +1240,35 @@ export class ChatPage {
   /** Why the room is empty (an error), or null; while teams load with no reason, the room is a skeleton. */
   private roomWhy: string | null = null;
 
+  private shared?: File[];
+
+  /** A launch does not authorize sending to the last room. Follow team
+   * switches until the person explicitly adds the images to a draft. */
+  offerShare(files: File[]): void {
+    if (this.stopped) return;
+    this.shared = files;
+    if (this.room) this.renderShare(this.room.channel);
+  }
+
+  private renderShare(channel: string): void {
+    const files = this.shared;
+    if (!files) return;
+    const dismiss = () => {
+      this.shared = undefined;
+      bar.remove();
+    };
+    const bar = this.el("div", { class: "share-offer", role: "status" },
+      files.length ? (files.length === 1 ? "1 shared image" : files.length + " shared images")
+        : "Could not open the share. Try again with up to 4 images (50 MB each).",
+      files.length ? this.el("button", { class: "btn primary", type: "button", onclick: () => {
+        if (this.room?.channel !== channel || this.shared !== files) return;
+        dismiss();
+        this.files.add(channel, files);
+      } }, "Attach here") : null,
+      this.el("button", { class: "btn ghost", type: "button", onclick: dismiss }, "Dismiss"));
+    this.composer.prepend(bar);
+  }
+
   private renderRoom(why: string | null = null): void {
     if (!this.roomEl) return;
     this.roomWhy = why;
@@ -1269,6 +1285,7 @@ export class ChatPage {
       return;
     }
     const channel = this.room.channel;
+    this.renderShare(channel);
     const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: this.composePlaceholder(channel), "aria-label": "Message",
       "aria-autocomplete": "list" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
@@ -1316,13 +1333,29 @@ export class ChatPage {
       ev.preventDefault();
       this.files.add(channel, files as Picked[]);
     });
-    const picker = this.el("input", { type: "file", multiple: true, hidden: true, id: "attach-input", tabindex: "-1" }) as HTMLInputElement;
-    picker.addEventListener("change", () => {
-      const files = [...(picker.files ?? [])];
-      picker.value = "";
-      if (files.length) this.files.add(channel, files as Picked[]);
-    });
-    const clip = this.el("button", { type: "button", class: "btn ghost attach", "aria-label": "Attach files", title: "Attach files (images, videos, files)", onclick: () => picker.click() }, "+");
+    const input = (id: string, accept?: string) => {
+      const picker = this.el("input", { type: "file", multiple: true, hidden: true, id, accept, tabindex: "-1" }) as HTMLInputElement;
+      picker.addEventListener("change", () => {
+        const files = [...(picker.files ?? [])];
+        picker.value = "";
+        if (files.length) this.files.add(channel, files);
+      });
+      return picker;
+    };
+    const picker = input("attach-input");
+    const photos = input("attach-media", "image/*,video/*");
+    const choose = () => {
+      if (!this.env.doc.defaultView?.matchMedia("(pointer: coarse), (max-width: 700px)").matches) return picker.click();
+      const dialog = this.el("dialog", { class: "create-team attach-options", "aria-label": "Attach files" }) as HTMLDialogElement;
+      const option = (label: string, target?: HTMLInputElement) => this.el("button", {
+        type: "button", class: "btn", onclick: () => { dialog.close(); target?.click(); },
+      }, label);
+      dialog.append(option("Photos and videos", photos), option("Browse files", picker), option("Cancel"));
+      dialog.onclose = () => dialog.remove();
+      this.composer.append(dialog);
+      dialog.showModal();
+    };
+    const clip = this.el("button", { type: "button", class: "btn ghost attach", "aria-label": "Attach files", title: "Attach files (images, videos, files)", onclick: choose }, "+");
     box.addEventListener("keydown", (ev) => {
       const k = ev as KeyboardEvent;
       if (mentions.key(k)) return;
@@ -1336,7 +1369,7 @@ export class ChatPage {
     this.composer.appendChild(this.el("form", { class: "send", onsubmit: (ev) => {
       ev.preventDefault();
       send();
-    } }, clip, picker, box, this.el("button", { type: "submit", class: "btn primary", id: "send-button" })));
+    } }, clip, picker, photos, box, this.el("button", { type: "submit", class: "btn primary", id: "send-button" })));
     this.composer.appendChild(err);
     this.refreshSend(channel);
     this.env.doc.title = this.teamLabel(this.teams.find((t) => t.channel === channel), channel) + " · Maxplayer chat";
@@ -1889,6 +1922,7 @@ export class ChatPage {
   stop(): void {
     this.env.doc.defaultView?.removeEventListener("online", this.resumeStart);
     this.stopped = true;
+    this.shared = undefined;
     this.push?.stop();
     const viewport = this.env.doc.defaultView?.visualViewport;
     viewport?.removeEventListener("resize", this.fitViewport);
