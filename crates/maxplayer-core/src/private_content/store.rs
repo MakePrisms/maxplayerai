@@ -60,6 +60,23 @@ impl ContentStore {
         ).map_err(db_error)?;
         Self::initialize(db)
     }
+    /// The store at `path` as it is, for reading only: it creates no file and no table. `None` when
+    /// this home has no such store.
+    pub fn open_existing(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db_error)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(db_error)?;
+        Ok(Some(Self { db }))
+    }
     #[cfg(test)]
     pub fn in_memory() -> Result<Self> {
         Self::initialize(Connection::open_in_memory().map_err(db_error)?)

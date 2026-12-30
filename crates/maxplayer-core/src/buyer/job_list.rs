@@ -12,24 +12,37 @@ use crate::private_content::{channel::ContentContext, public_v2};
 
 /// The state of a job without a confirmed award (`get_job.settlement.state` is `none` there).
 const AWAITING_AWARD: &str = "awaiting_award";
+/// The error of a later turn that is open while this home has sessions switched off.
+const SESSIONS_OFF: &str = "this turn is open, but sessions are off on this home ([sessions] \
+     enabled = false in config.toml), so the daemon does not settle it";
 /// How much of the task's first line is returned: enough to recognise the job.
 const TASK_CHARS: usize = 120;
 
-pub(super) fn list_jobs(context: &BuyerContext, id: Value) -> Response {
-    let in_work = match context.store.jobs_in_work() {
-        Ok(rows) => rows,
-        Err(error) => return Response::err(id, CODE_INTERNAL, format!("list_jobs: {error}")),
-    };
-    let offers = Offers::open(context);
-    let jobs: Result<Vec<Value>, String> = in_work
-        .into_iter()
-        .map(|(job_id, since)| entry(context, &offers, &job_id, since))
-        .collect();
+pub(super) async fn list_jobs(context: &Arc<BuyerContext>, id: Value) -> Response {
+    let context = Arc::clone(context);
+    // Several database reads per job, and each can wait for a lock: not on the async runtime.
+    let jobs = tokio::task::spawn_blocking(move || in_work(&context))
+        .await
+        .unwrap_or_else(|_| Err("reading the job records stopped".into()));
     match jobs {
         Ok(jobs) => Response::ok(id, json!({ "count": jobs.len(), "jobs": jobs })),
         // A list that silently leaves a job out would say "no such job" about money in flight.
         Err(error) => Response::err(id, CODE_INTERNAL, format!("list_jobs: {error}")),
     }
+}
+
+fn in_work(context: &BuyerContext) -> Result<Vec<Value>, String> {
+    let rows = context
+        .store
+        .jobs_in_work()
+        .map_err(|error| error.to_string())?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let offers = Offers::open(context);
+    rows.into_iter()
+        .map(|(job_id, since)| entry(context, &offers, &job_id, since))
+        .collect()
 }
 
 fn entry(
@@ -44,17 +57,29 @@ fn entry(
         .map_err(|error| error.to_string())?;
     let facts = settlement::facts(context, job_id, award.is_some(), false)?;
     let settlement = settlement::hint(&facts);
-    let turn = settlement["turn"].as_u64().unwrap_or(1);
-    let state = match settlement["state"].as_str() {
+    let mut turn = settlement["turn"].as_u64().unwrap_or(1);
+    let mut state = match settlement["state"].as_str() {
         None | Some("none") => AWAITING_AWARD,
         Some(state) => state,
     };
-    let offer = offers.get(job_id);
-    // A later turn has its own price and deadline.
-    let live_turn = context
+    let mut error = settlement.get("error").cloned();
+    let turns = context
         .store
         .session_turns(job_id)
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    // With sessions off, `facts` does not look at later turns and reads the job as settled, while a
+    // turn is open and its price can be held. Nothing settles that turn, so say so.
+    if state == "settled"
+        && !context.home.config.sessions.enabled()
+        && let Some(open) = session_reply::next_unsettled_turn(&turns)
+    {
+        turn = u64::from(open.turn);
+        state = "failed";
+        error = Some(json!(SESSIONS_OFF));
+    }
+    let offer = offers.get(job_id);
+    // A later turn has its own price and deadline.
+    let live_turn = turns
         .into_iter()
         .find(|row| u64::from(row.turn) == turn && session_reply::live(row));
     let (amount_sats, deadline_unix) = match (&live_turn, &offer) {
@@ -73,8 +98,8 @@ fn entry(
             .or_else(|| offer.as_ref().and_then(|offer| offer.seller_pubkey.clone())),
         "task": offer.as_ref().map(|offer| title(&offer.task)),
     });
-    if let Some(error) = settlement.get("error") {
-        job["error"] = error.clone();
+    if let Some(error) = error {
+        job["error"] = error;
     }
     Ok(job)
 }
@@ -92,7 +117,7 @@ fn title(task: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// The locally stored offers. A store that cannot be opened or an offer that is not in it costs the
+/// The locally stored offers, opened for reading only. A store that is not there or cannot be opened or an offer that is not in it costs the
 /// title, never the job.
 struct Offers {
     private: Option<ContentContext>,
@@ -103,10 +128,15 @@ impl Offers {
     fn open(context: &BuyerContext) -> Self {
         let private = buyer_keys(&context.home)
             .ok()
-            .and_then(|keys| ContentContext::open(&context.home, &keys.public_key().to_hex()).ok());
+            .and_then(|keys| {
+                ContentContext::open_existing(&context.home, &keys.public_key().to_hex()).ok()
+            })
+            .flatten();
         Self {
             private,
-            public: public_v2::Context::open(&context.home).ok(),
+            public: public_v2::Context::open_existing(&context.home)
+                .ok()
+                .flatten(),
         }
     }
 
@@ -261,6 +291,51 @@ mod tests {
                 .set_turn_state(&followup, "collected", None, 210)
                 .unwrap();
             assert!(list(&daemon.context).await.is_empty());
+        }
+    }
+
+    /// With sessions off, the settlement code reads the job as settled at turn 1.
+    #[tokio::test]
+    async fn list_jobs_never_calls_an_open_turn_settled_when_sessions_are_off() {
+        let daemon = daemon_with(|home| home.config.sessions.enabled = Some(false)).await;
+        let store = &daemon.context.store;
+        let (job, followup) = (hex(0x10), format!("f{}", &hex(0x10)[1..]));
+        store.reserve(&job, 5, 1_000, 100).unwrap();
+        store
+            .record_award(&job, &hex(2), &hex(3), &hex(4), 5, 100)
+            .unwrap();
+        store.convert_to_spent(&job, 5, 110).unwrap();
+        store
+            .put_turn(&followup, &job, 2, "{}", 7, 9_000, 200)
+            .unwrap();
+        store.reserve(&followup, 7, 1_000, 200).unwrap();
+        store.set_turn_state(&followup, "sent", None, 200).unwrap();
+
+        let jobs = list(&daemon.context).await;
+        assert_eq!(jobs.len(), 1, "its price is held");
+        assert_eq!(jobs[0]["state"], "failed");
+        assert_eq!(jobs[0]["error"], SESSIONS_OFF);
+        assert_eq!(jobs[0]["turn"], 2);
+        assert_eq!(jobs[0]["amount_sats"], 7);
+        assert_eq!(jobs[0]["deadline_unix"], 9_000);
+    }
+
+    /// A read must not make files: with no content store the job is listed without its title.
+    #[tokio::test]
+    async fn list_jobs_creates_no_content_store() {
+        let daemon = daemon().await;
+        let store = &daemon.context.store;
+        let paths = ["private-content.sqlite", "public-v2.sqlite"]
+            .map(|name| daemon.context.home.root.join(name));
+        for path in &paths {
+            assert!(!path.exists(), "precondition: {}", path.display());
+        }
+        store
+            .put_pending_award(&hex(1), 5, None, None, 100)
+            .unwrap();
+        assert_eq!(list(&daemon.context).await.len(), 1);
+        for path in &paths {
+            assert!(!path.exists(), "list_jobs made {}", path.display());
         }
     }
 

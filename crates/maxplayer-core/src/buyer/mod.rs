@@ -514,7 +514,7 @@ async fn dispatch(context: &Arc<BuyerContext>, request: Request) -> Response {
         "post_job" => post_job(context, id, request.params).await,
         "prepare_post_job" => preparations::start(context, id, request.params).await,
         "get_job" => get_job(context, id, request.params).await,
-        "list_jobs" => job_list::list_jobs(context, id),
+        "list_jobs" => job_list::list_jobs(context, id).await,
         "award" => award(context, id, request.params).await,
         "collect" => collect(context, id, request.params).await,
         "reply" => session_reply::reply(context, id, request.params).await,

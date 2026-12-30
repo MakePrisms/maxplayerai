@@ -26,6 +26,17 @@ impl ContentContext {
             recipient: recipient.into(),
         })
     }
+    /// [`Self::open`] for reading only: `None` when this home has no private content yet.
+    pub fn open_existing(home: &MaxplayerHome, recipient: &str) -> Result<Option<Self>> {
+        super::require_hex(recipient, 32)?;
+        let policy = Policy::from_home(home)?;
+        let store = ContentStore::open_existing(&home.root.join("private-content.sqlite"))?;
+        Ok(store.map(|store| Self {
+            policy,
+            store,
+            recipient: recipient.into(),
+        }))
+    }
     pub fn recipient(&self) -> &str {
         &self.recipient
     }
