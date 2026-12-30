@@ -79,6 +79,8 @@ fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         Some("reviewer") => crate::reviewer_cli::run(&args[2..], out, err),
         Some("accept") => crate::accept_cli::run(&args[2..], out, err),
         Some("collect") => crate::collect_cli::run(&args[2..], out, err),
+        #[cfg(feature = "wallet")]
+        Some("job") => crate::job_cli::run(&args[2..], out, err),
         Some("delivery") => crate::delivery_cli::run(&args[2..], out, err),
         Some("doctor") => crate::doctor::run(&args[2..], out, err),
         // INTERNAL (Track B): container-side delivery orchestrator. Not advertised in usage.
@@ -446,6 +448,11 @@ fn write_usage(out: &mut dyn Write) {
     let _ = writeln!(
         out,
         "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself; `update auto on` lets a running daemon do it (`maxplayer update --help`)"
+    );
+    #[cfg(feature = "wallet")]
+    let _ = writeln!(
+        out,
+        "  maxplayer job watch <job_id>... [--timeout-secs <n>] [--json]   # buyer: wait until every job has ended, print the outcomes, exit (`maxplayer job --help`)"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(
@@ -910,6 +917,10 @@ mod tests {
         cases.push(("sandbox-reap --help", "maxplayer sandbox-reap"));
         #[cfg(feature = "wallet")]
         cases.push(("sandbox-probe --help", "maxplayer sandbox-probe"));
+        #[cfg(feature = "wallet")]
+        cases.push(("job --help", "maxplayer job watch"));
+        #[cfg(feature = "wallet")]
+        cases.push(("job watch --help", "maxplayer job watch"));
         #[cfg(feature = "wallet")]
         cases.push(("team --help", "maxplayer team"));
         #[cfg(feature = "wallet")]

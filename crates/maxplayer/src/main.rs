@@ -18,6 +18,8 @@ mod doctor;
 #[cfg(test)]
 mod test_exec;
 mod exec;
+#[cfg(feature = "wallet")]
+mod job_cli;
 mod mcp;
 // `maxplayer mint` (info) and `maxplayer mint install` (the released `maxplayer-mint` + <home>/mint/).
 mod mint_cli;

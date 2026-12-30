@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use maxplayer_core::buyer::protocol::Response;
 use maxplayer_core::buyer::{LOCK_FILE, SOCKET_FILE, client};
 use maxplayer_core::home::MaxplayerHome;
 use serde_json::Value;
@@ -120,7 +121,11 @@ fn spawn_detached(home_root: &Path) -> Result<(), String> {
 /// Call a daemon method over the socket, returning its `result` value or a flattened error message.
 /// The daemon owns the money authority; this is a pure transport.
 pub fn call(sock: &Path, method: &str, params: Value) -> Result<Value, String> {
-    let response = client::call(sock, method, params).map_err(|error| error.to_string())?;
+    flatten(method, client::call(sock, method, params))
+}
+
+fn flatten(method: &str, response: Result<Response, client::ClientError>) -> Result<Value, String> {
+    let response = response.map_err(|error| error.to_string())?;
     if let Some(error) = response.error {
         return Err(error.message);
     }
@@ -133,6 +138,17 @@ pub fn call(sock: &Path, method: &str, params: Value) -> Result<Value, String> {
 pub fn ensure_then_call(home: &MaxplayerHome, method: &str, params: Value) -> Result<Value, String> {
     let sock = ensure(home)?;
     call(&sock, method, params)
+}
+
+/// [`ensure_then_call`] that reports a daemon which does not answer within `timeout` as an error.
+pub fn ensure_then_call_within(
+    home: &MaxplayerHome,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let sock = ensure(home)?;
+    flatten(method, client::call_within(&sock, method, params, timeout))
 }
 
 #[cfg(test)]
