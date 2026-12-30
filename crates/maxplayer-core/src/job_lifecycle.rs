@@ -1424,7 +1424,19 @@ impl WaitReads {
     /// The wait ran out: the newest view that read and when that read began, else the relay error.
     fn finish(self) -> Result<(JobView, u64), JobLifecycleError> {
         match (self.last_view, self.last_error) {
-            (Some(read), _) => Ok(read),
+            (Some((view, read_at)), error) => {
+                // The caller gets the older view as `pending` and reads again; if the relay still
+                // fails, that call returns the error. Name it here for the operator.
+                if let Some(error) = error {
+                    crate::opline!(
+                        "get_job {}: at least one read of this wait failed ({}); returning the \
+                         newest view that read",
+                        view.job_id,
+                        gateway::log_safe_text(&error.to_string())
+                    );
+                }
+                Ok((view, read_at))
+            }
             (None, Some(error)) => Err(error),
             (None, None) => Err(JobLifecycleError::Relay("the wait made no relay read".into())),
         }
@@ -1499,6 +1511,7 @@ pub async fn get_job_awaiting_events_read_at_async(
         let this_fetch = wait_read_window(fetch_timeout, remaining);
         let read_at = now_unix();
         let read = fetch_job_view_async(home, &keys, &request.job_id, this_fetch, read_at).await;
+        let read_failed = read.is_err();
         if let Some(mut view) = reads.record(read, read_at, wait_for)? {
             view.pending = false;
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
@@ -1511,8 +1524,30 @@ pub async fn get_job_awaiting_events_read_at_async(
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
             return Ok((view, read_at));
         }
-        await_job_event(&mut events, &request.job_id, remaining.min(SAFETY_RECHECK)).await;
+        pause_before_reread(&mut events, &request.job_id, remaining, read_failed).await;
     }
+}
+
+/// The pause between two reads of an event-driven wait: until an event for the job arrives, at most
+/// [`SAFETY_RECHECK`] and at most the time `remaining`.
+///
+/// After a FAILED read it first waits [`WAIT_POLL_INTERVAL`]. A read can fail at once (a refused
+/// sign-in, a malformed relay url) and [`await_job_event`] can return at once (a closed or lagged
+/// fan-out), so without this pause the two together would retry in a tight loop until the cap. An
+/// event that arrives meanwhile stays queued in `events` and ends the wait right after it.
+async fn pause_before_reread(
+    events: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+    job_id: &str,
+    remaining: Duration,
+    read_failed: bool,
+) {
+    let mut window = remaining;
+    if read_failed {
+        let backoff = window.min(WAIT_POLL_INTERVAL);
+        tokio::time::sleep(backoff).await;
+        window -= backoff;
+    }
+    await_job_event(events, job_id, window.min(SAFETY_RECHECK)).await;
 }
 
 /// Wait until an event referencing `job_id` arrives, the window elapses, or the fan-out reports we
@@ -7609,6 +7644,29 @@ mod tests {
                 "{wait_loop:?}: wait took {elapsed:?}, past the {bound:?} bound (MCP tool deadline 15 s)"
             );
         }
+    }
+
+    // A read that fails at once and a fan-out that returns at once (closed) must not add up to a
+    // tight retry loop. A read that succeeded keeps waking on the event alone.
+    // BITE: ignore `read_failed` in `pause_before_reread`.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_not_retried_without_a_pause() {
+        let (tx, events) = tokio::sync::broadcast::channel(1);
+        drop(tx);
+        let waited = |remaining, read_failed| {
+            let mut events = events.resubscribe();
+            async move {
+                let start = tokio::time::Instant::now();
+                pause_before_reread(&mut events, "job", remaining, read_failed).await;
+                start.elapsed()
+            }
+        };
+        let left = Duration::from_secs(9);
+        assert!(waited(left, true).await >= WAIT_POLL_INTERVAL);
+        assert!(waited(left, false).await < WAIT_POLL_INTERVAL);
+        // Never past the wait's cap.
+        let short = Duration::from_millis(50);
+        assert!(waited(short, true).await < WAIT_POLL_INTERVAL);
     }
 
     // TOOTH — user report rpt_…SEPQZ4M9, #1383 part C: `get_job(wait_for=…)` returned `job lifecycle
