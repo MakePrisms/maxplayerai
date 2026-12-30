@@ -227,8 +227,8 @@ const NO_SENTINEL_FEEDBACK: &str =
 /// differs, because "no execution was observed" sends the buyer after a dead harness instead of
 /// after the time the job had.
 pub(super) const OUT_OF_TIME_FEEDBACK: &str = "seller's agent was still running shortly before the \
-    deadline and was stopped; it left no files and no answer that can be delivered, so nothing was \
-    delivered; allow more time, or ask for less in one job";
+    deadline and was stopped; it left no file changes and no answer that can be delivered, so \
+    nothing was delivered; allow more time, or ask for less at once";
 /// Buyer-facing reason when the agent answered inline but the answer ran past
 /// [`INLINE_ANSWER_MAX_BYTES`]: the job ran, the answer is not deliverable cut, and the buyer's fix is
 /// on its side (ask for a shorter answer, or for one written to a file). Worded for any offer: most
@@ -28935,6 +28935,68 @@ esac"#,
         home.config.seller_heartbeat.interval_secs = 3600;
         let runner = SellerNodeRunner::boot(home).await.expect("boot runner");
         (runner, root)
+    }
+
+    /// The whole path for job ec6f9d82: the outcome FILE, through `classify_container_outcome` and
+    /// `fail_container_delivery`, to the roster. The same `out_of_time` file strikes when it does not
+    /// echo the hand-off nonce, because then the job could have written it.
+    /// RED ON REVERT: pass `true` for `outcome_authentic`, or strike in the `out_of_time` branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_out_of_time_outcome_file_strikes_only_when_it_is_not_authentic() {
+        use crate::delivery_orchestrator as orch;
+        use std::os::unix::process::ExitStatusExt;
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let (runner, root) = drain_runner("out-of-time-strike", &fixture).await;
+        // The fixture's harness has no label, so read its state, not the advertised names.
+        runner.agents.restore(0);
+        assert!(runner.agents.entry(0).is_some() && runner.agents.unavailable(0).is_none());
+        let job_id = "e".repeat(64);
+        for (nonce, authentic) in [("expected", true), ("planted", false)] {
+            let io_dir = root.join(format!("io-{nonce}"));
+            std::fs::create_dir_all(&io_dir).unwrap();
+            let outcome = orch::Phase1Outcome {
+                status: orch::Phase1Status::NoSentinel,
+                detail: "empty tree".to_owned(),
+                delivery_oid: None,
+                agent: Some(orch::AgentOutcome {
+                    session: Some(orch::SessionOutcome {
+                        turn_status: "out_of_time".to_owned(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                wall_time_ms: 10,
+                handoff_nonce: Some(nonce.to_owned()),
+            };
+            orch::write_outcome(&io_dir, &outcome).unwrap();
+            let Err(failure) = runner.classify_container_outcome(
+                &job_id,
+                &io_dir,
+                std::process::ExitStatus::from_raw(0),
+                None,
+                "main",
+                Instant::now(),
+                true,
+                "expected",
+                InlineAnswerRule::Marked,
+            ) else {
+                panic!("an empty tree is not a delivery")
+            };
+            assert!(
+                matches!(
+                    &failure,
+                    ContainerDeliveryFailure::NoSentinel { out_of_time, outcome_authentic, .. }
+                        if *out_of_time == authentic && *outcome_authentic == authentic
+                ),
+                "{nonce}"
+            );
+            let buyer = Keys::generate().public_key().to_hex();
+            runner
+                .fail_container_delivery(&job_id, &buyer, 0, true, failure)
+                .await;
+            assert_eq!(runner.agents.unavailable(0).is_none(), authentic, "{nonce}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// #1299 advisor r1 — the drain's exit condition counts the work lane (an award mid-handler) and

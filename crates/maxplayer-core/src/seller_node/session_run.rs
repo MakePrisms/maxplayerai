@@ -2680,6 +2680,15 @@ mod tests {
             unreachable!()
         };
         *out_of_time = true;
+        // A cut partial reply is over the limit first, whatever ended the turn.
+        let mut long = turn_no_sentinel(Some(cut("x".repeat(6000))), true, true, true);
+        if let ContainerDeliveryFailure::NoSentinel { out_of_time, .. } = &mut long {
+            *out_of_time = true;
+        }
+        assert_eq!(
+            turn_failure(long, TurnStatus::OutOfTime, true),
+            reply_too_long()
+        );
         let failure = turn_failure(late, TurnStatus::OutOfTime, true);
         assert_eq!(failure.code, ReasonCode::NoSentinel);
         assert_eq!(failure.feedback, OUT_OF_TIME_FEEDBACK);
