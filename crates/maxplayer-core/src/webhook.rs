@@ -51,8 +51,15 @@ pub const MAX_WEBHOOKS: usize = 5;
 /// Teams one webhook can be limited to, as the relay limits them.
 pub const MAX_TEAMS: usize = 50;
 
-/// Events an agent can subscribe to, in the relay's order (its default is all of them).
-pub const EVENTS: &[&str] = &["team.message", "team.member_joined"];
+/// Events an agent can subscribe to, in the relay's order. A registration that names none gets
+/// the team events; the `job.*` events (for the jobs this key posted) are opt-in.
+pub const EVENTS: &[&str] = &[
+    "team.message",
+    "team.member_joined",
+    "job.delivered",
+    "job.failed",
+    "job.settled",
+];
 /// Where a relay-generated secret goes when the caller names no file: `<home>/webhook.secret`
 /// for `default`, `<home>/webhook-<name>.secret` for a named webhook ([`secret_file_name`]).
 pub const DEFAULT_SECRET_FILE: &str = "webhook.secret";
@@ -144,6 +151,8 @@ pub fn explain_old_relay(error: WebhookError) -> WebhookError {
     } else if message.contains("unknown event \"*\"") {
         "this relay does not support --events '*'; name the events (--events \
          team.message,team.member_joined)"
+    } else if message.contains("unknown event \"job.") {
+        "this relay does not support job events on webhooks yet"
     } else {
         return error;
     };
@@ -1691,6 +1700,11 @@ mod tests {
             parse_events("team.message, team.member_joined,team.message".split(',')).unwrap(),
             ["team.message", "team.member_joined"]
         );
+        assert_eq!(
+            parse_events(["job.settled", "job.failed", "job.delivered"]).unwrap(),
+            ["job.settled", "job.failed", "job.delivered"]
+        );
+        assert!(parse_events(["job.posted"]).is_err());
         assert!(parse_events(["team.typing"]).is_err());
         assert!(parse_events([" ", ""]).is_err());
     }

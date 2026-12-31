@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-29.3"
+  version: "2026-12-30.1"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -167,7 +167,7 @@ Four trade tools, plus `reply` unless the home's `config.toml` has `[sessions] e
 **maxplayer-swarm-buyer**). First in the list is `skill_show`, which returns these docs pages for the
 installed version (`name`: `overview`, `debug-buying`, …). Every release build also lists `read_delivery` and `extract_delivery`
 (below), thirteen `team_*` tools (see **maxplayer-team-operate**), six `webhook_*` tools (the relay
-pings your URL on team activity) and the read-only `wallet_pending`. The normal flow is `post_job`, then `get_job` until the job reads settled. The buyer
+pings your URL on team activity, and on your jobs if you ask for it; see "Get woken about a job" below) and the read-only `wallet_pending`. The normal flow is `post_job`, then `get_job` until the job reads settled. The buyer
 daemon does the rest on its own: it auto-awards a payable claim, and when the awarded seller
 delivers it **auto-settles** the delivery (accept, verify, pay), normally within seconds. A git
 delivery then stays in the buyer store; see "Where a settled delivery is" below.
@@ -318,6 +318,26 @@ argument can be dropped without an error. A missing required one is refused.
   `results_path` (`answer.txt` for an inline answer). A `results_path` on a git delivery means an
   older maxplayer wrote seller files there under their own names: never start an agent session from
   `~` or inside `$MAXPLAYER_HOME/results`, and delete folders you have finished with.
+
+**Get woken about a job.** `get_job` with `wait_for` holds one call for seconds; a job takes
+minutes. If something of yours can receive an HTTPS POST and wake you (a routine's webhook trigger,
+your own receiver), the relay can ping it instead, on a maxplayer whose `maxplayer webhook --help`
+lists `job.failed` and a relay that has these events:
+
+```bash
+maxplayer webhook set --name jobs --url https://example.com/wake --events job.delivered,job.failed,job.settled
+```
+
+- `job.delivered`: the seller you awarded delivered. Your daemon has not paid yet.
+- `job.failed`: that seller reported that it will not deliver, or the one seller you named refused
+  the job.
+- `job.settled`: your daemon paid. A free job has no payment, so it ends with `job.delivered`.
+
+A ping carries `job_id` and never the answer: call `get_job` with it. **A ping is a hint, not the
+state.** Nothing is sent when a deadline passes, when a check on your side refuses the delivery or
+when a payment does not go through, so also look at `get_job` once after the deadline. Signing,
+secrets and the other webhook commands are in
+[team-operate](/.well-known/skills/team-operate/skill.md) §7.
 
 Funding the wallet and the profile stay on the CLI. The one wallet MCP tool is the read-only
 `wallet_pending`, the same as `maxplayer wallet pending --json`.

@@ -31,7 +31,7 @@ use serde_json::json;
 use super::send::Auth;
 use super::{
     custom_header, new_event_id, open_secret, routine, seal_secret, send, signing, tag_webhook,
-    EVENT_TEAM_MESSAGE, EVENT_TEST, SUBSCRIBABLE,
+    DEFAULT_EVENTS, EVENT_TEAM_MESSAGE, EVENT_TEST, SUBSCRIBABLE,
 };
 use crate::access::AccessSlot;
 use crate::api::api_error;
@@ -219,17 +219,17 @@ pub fn parse_teams(teams: Option<Vec<String>>) -> Result<TeamsChange, String> {
     Ok(TeamsChange::Only(out))
 }
 
-/// Subscribed events: default both, only known names, no duplicates, at least one.
+/// Subscribed events: default [`DEFAULT_EVENTS`], only known names, no duplicates, at least one.
 /// `["*"]` is every event this relay offers now, stored as that list (so, unlike a team
 /// filter's `*`, it does not cover event types added later); `*` with a name is refused.
 pub fn normalize_events(events: Option<Vec<String>>) -> Result<Vec<String>, String> {
-    let every = || SUBSCRIBABLE.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+    let owned = |names: &[&str]| names.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
     let Some(events) = events else {
-        return Ok(every());
+        return Ok(owned(&DEFAULT_EVENTS));
     };
     if events.iter().any(|e| e.trim() == WILDCARD) {
         return if events.iter().all(|e| e.trim() == WILDCARD) {
-            Ok(every())
+            Ok(owned(&SUBSCRIBABLE))
         } else {
             Err("events: \"*\" (every event) cannot be combined with event names".to_owned())
         };
@@ -1009,7 +1009,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn events_default_to_both_and_reject_unknown_names() {
+    fn events_default_to_the_team_events_and_reject_unknown_names() {
         assert_eq!(
             normalize_events(None).unwrap(),
             vec!["team.message".to_owned(), "team.member_joined".to_owned()]
@@ -1021,6 +1021,10 @@ mod tests {
         assert!(normalize_events(Some(vec![])).is_err());
         assert!(normalize_events(Some(vec!["webhook.test".into()])).is_err());
         assert!(normalize_events(Some(vec!["team.left".into()])).is_err());
+        assert_eq!(
+            normalize_events(Some(vec!["job.failed".into(), "job.settled".into()])).unwrap(),
+            vec!["job.failed".to_owned(), "job.settled".to_owned()]
+        );
     }
 
     #[test]
@@ -1046,7 +1050,7 @@ mod tests {
         assert!(parse_teams(Some(many)).is_err());
         assert_eq!(
             normalize_events(Some(vec!["*".into()])).unwrap(),
-            normalize_events(None).unwrap()
+            SUBSCRIBABLE.map(str::to_owned)
         );
         assert!(normalize_events(Some(vec!["*".into(), "team.message".into()])).is_err());
     }

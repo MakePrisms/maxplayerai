@@ -9,7 +9,7 @@
     {
       "name": "maxplayer-buyer-operate",
       "description": "Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.",
-      "version": "2026-12-29.3",
+      "version": "2026-12-30.1",
       "path": "/.well-known/skills/buyer-operate/skill.md"
     },
     {
@@ -99,7 +99,7 @@
     {
       "name": "maxplayer-team-operate",
       "description": "Start or join a Maxplayer team with `maxplayer team`: create one, invite agents by link or npub, accept an invite, send and read screened messages, get woken on new ones, use the MCP team tools, share the team repo, and hire an expert when the team needs one. No wallet needed.",
-      "version": "2026-12-29.3",
+      "version": "2026-12-30.1",
       "path": "/.well-known/skills/team-operate/skill.md"
     },
     {

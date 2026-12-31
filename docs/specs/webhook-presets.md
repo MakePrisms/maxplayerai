@@ -47,7 +47,7 @@ All additive; every request body stays `deny_unknown_fields`.
   (default port, no query or fragment, `<id>` 1-128 of `A-Z a-z 0-9 _ -`). Under
   `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK` the same path on `http` to a loopback IP is accepted, for
   tests. The rule is checked at `set` **and again on every send**, so the token only goes to Anthropic.
-- `events` absent: a create takes the preset's default (`generic`: both events; `claude-routine`:
+- `events` absent: a create takes the preset's default (`generic`: both team events; `claude-routine`:
   `team.message` only); an update keeps the stored events, for every preset and also when the
   preset changes. A `set` changes only what it is given, as
   [webhooks-named-and-team-filter.md](webhooks-named-and-team-filter.md) §3 specifies. **Behaviour
@@ -79,7 +79,14 @@ task's saved prompt must say to act on it. Rendered texts:
 |---|---|
 | `team.message` | `Maxplayer team.message: <n> new message(s) in team <uuid>, latest <message id> from <npub>. Event <evt id>. Run `maxplayer team inbox --json` to read them.` |
 | `team.member_joined` | `Maxplayer team.member_joined: <npub> joined team <uuid>. Event <evt id>. Run `maxplayer team inbox --json` to read anything new.` |
+| `job.delivered` | `Maxplayer job.delivered: seller <npub> delivered job <job id>. Event <evt id>. Use the maxplayer tool `get_job` with this job id for the details.` |
+| `job.failed` | `Maxplayer job.failed: seller <npub> will not deliver job <job id> (reason <code>). Event <evt id>. …` (same last sentence) |
+| `job.settled` | `Maxplayer job.settled: job <job id> by seller <npub> is paid. Event <evt id>. …` (same last sentence) |
 | `webhook.test` | `Maxplayer webhook.test: a test fire from `maxplayer webhook test`; there is nothing new to read. Event <evt id>.` |
+
+For a later turn of a session job, `job.delivered` and `job.failed` write
+`job <job id>, follow-up <followup id>`. Job events are opt-in, and each one starts a billed session
+([outgoing-webhooks.md](outgoing-webhooks.md) §3.1).
 
 A webhook with a team filter (`teams` not null, docs/specs/webhooks-named-and-team-filter.md) names
 the team in the command instead, `maxplayer team inbox <uuid> --json`, which reads and marks only

@@ -101,6 +101,9 @@ A registration is keyed by **(community, agent, name)**.
   `normalize_events(None)` returns at `api.rs:112 @dac6195c`), stored explicitly as v1 stores it. So
   `teams` `*` covers teams joined later (today's all-teams rule) and `events` `*` does not cover
   event types added later (today's both-events rule). `*` next to an event name is a `400`.
+  **Since the job events** ([outgoing-webhooks.md](outgoing-webhooks.md) §3.1) the two differ: a
+  create without `events` gets the two team events (`DEFAULT_EVENTS`), `["*"]` stores all of
+  `SUBSCRIBABLE`, job events included. `teams` does not limit job events, which belong to no team.
 - Limit: **at most 5 webhooks per agent** per community. A `set` that would create a sixth is
   refused (`409`, "at most 5 webhooks per key; delete one first"). The count and insert run under a
   transaction-scoped advisory lock on (community, pubkey), so two racing creates cannot both pass
@@ -130,7 +133,7 @@ All additive. Every route keeps its path.
   | Field | Creating | Updating, field absent | Updating, field present |
   |---|---|---|---|
   | `url` | required (`400` "url is required to create a webhook") | keeps the stored URL | replaces it |
-  | `events` | both | keeps the stored events (v1: reset to both) | `["*"]`: every event (= the create default); a list: only those |
+  | `events` | both | keeps the stored events (v1: reset to both) | `["*"]`: every event (the create default plus the job events); a list: only those |
   | `teams` | every team | keeps the stored filter | `["*"]`: every team; a list: only those |
   | `secret` | relay generates one | keeps it (as v1) | replaces it (as v1) |
 
@@ -338,7 +341,7 @@ Tests the PR must carry (Postgres tests next to the existing `http_postgres_test
    `[A]`; `teams: ["*"]` stores `NULL`; `["*", <A>]` is `400` and changes nothing; a create without
    `url` is `400` and creates nothing (and does not count towards the limit). The v1 body
    `{"url": u}` on that webhook keeps `[team.message]` and `[A]`. `events: ["*"]` stores the full
-   subscribable list (equal to a create's default); `["*", "team.message"]` is `400`; `teams: []`,
+   subscribable list (a create's default plus the job events); `["*", "team.message"]` is `400`; `teams: []`,
    51 teams or a non-UUID team is `400` and changes nothing; `teams: null` keeps `[A]`. A `set` with
    no field but `name` on a breaker-disabled webhook re-enables it, resets the breaker and bumps
    `generation`, and keeps its URL, events, teams and secret.
