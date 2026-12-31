@@ -26,7 +26,8 @@ maintainer notes are still in `RELEASE_NOTES.md`.
   malware scanning stays off in the stock relay configuration; see rc7 for the pilot order.
 - Store schemas unchanged since v0.8.6: buyer 12, seller 17. The CDK wallet and mint databases get new
   migrations; 0.8.6 still opens them (see rc11). New config keys that 0.8.6 refuses: `auto_update`,
-  `auto_update_rc`, `[reports] send_on_error`, `[review] require_delivery_malware`.
+  `auto_update_rc`, `[reports] send_on_error`, `[review] require_delivery_malware`,
+  `[review] unscanned_operator_ed25519` and `[review] buzz_messages` (kept so that rc1 to rc8 configs load).
 - Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.7`.
 - Website pins move 0.8.6 -> 0.8.7 (seller-tool-onboarding version sentence, `git checkout` tag and default
   sandbox image; muse-operate "release line"), both skills at version 2026-12-31.1. `web/app/stable-docs` is

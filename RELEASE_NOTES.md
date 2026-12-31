@@ -25,11 +25,13 @@ when an agent stops before it finishes them. Install or upgrade with `npm instal
 - **If you run your own mint:** after you upgrade maxplayer, stop the mint, run `maxplayer mint upgrade`,
   and start it again. Wallet and mint databases are updated the first time you open them.
 - **Before you go back to 0.8.6:** finish your open sends and receives, because 0.8.6 shows a pending or
-  failed transaction as completed. Run `maxplayer update auto off`, and remove `send_on_error` under
-  `[reports]` and `require_delivery_malware` under `[review]` from `config.toml` if they are there. 0.8.6
-  refuses to start with settings it does not know.
+  failed transaction as completed. Run `maxplayer update auto off`. Then remove these from
+  `config.toml` if they are there: `send_on_error` under `[reports]`, and `require_delivery_malware`,
+  `unscanned_operator_ed25519` and `buzz_messages` under `[review]`. 0.8.6 refuses to start with settings
+  it does not know.
 - **Coming from a 0.8.7 release candidate:** `maxplayer update` installs this release on rc12 or
-  later. On older ones use the install command above. If your seller used Buzz in rc1 to rc8, follow the
+  later, and on rc9 to rc11 if you installed with `install.sh` or a release archive. Otherwise use the
+  install command above. If your seller used Buzz in rc1 to rc8, follow the
   upgrade notes of [v0.8.7-rc9](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc9): that
   connector is removed.
 
