@@ -11,6 +11,30 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7
+
+- Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four `@maxplayerai/*`
+  packages (all five on `latest` 0.8.6, `rc` 0.8.7-rc13 before the tag); `rc` stays on 0.8.7-rc13. Built
+  from main through #1783 (`0769c13a`); tag on the bump PR's merge commit. No new npm package.
+- Binary change since rc13: #1734 (content store scan race). #1783 changes only the account website.
+- First stable release that `maxplayer update` can install. Homes with automatic updates on (rc9 or later;
+  global npm installs from rc12) install it within about 6 hours and run it after their next restart. Check one real update from an RC to
+  0.8.7 after the publish; it could not be tested before. Not tested on macOS.
+- Spec tests 16 and 20 of `docs/specs/versioned-docs.md` passed on rc13: an agent with a shell used
+  `maxplayer skill show`, an agent with MCP only used `skill_show`, and neither opened the website.
+- Relay: no deploy needed for the release. relay-v38 has the relay side of every change above. Delivery
+  malware scanning stays off in the stock relay configuration; see rc7 for the pilot order.
+- Store schemas unchanged since v0.8.6: buyer 12, seller 17. The CDK wallet and mint databases get new
+  migrations; 0.8.6 still opens them (see rc11). New config keys that 0.8.6 refuses: `auto_update`,
+  `auto_update_rc`, `[reports] send_on_error`, `[review] require_delivery_malware`.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.7`.
+- Website pins move 0.8.6 -> 0.8.7 (seller-tool-onboarding version sentence, `git checkout` tag and default
+  sandbox image; muse-operate "release line"), both skills at version 2026-12-31.1. `web/app/stable-docs` is
+  copied again at 0.8.7, so the site gets the 0.8.7 pages when the bump PR merges, before npm has the
+  release. Tag directly after the merge. A docs PR merged between the bump and the tag stops the release
+  (`stable-docs.mjs --check`).
+- The Buzz seller connector was only in rc1 to rc8 and is not in this release (#1759).
+
 ## v0.8.7-rc13
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
