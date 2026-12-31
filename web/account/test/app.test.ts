@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { IDBFactory } from "fake-indexeddb";
 import { generateSecretKey, getPublicKey, finalizeEvent } from "nostr-tools/pure";
 import * as nip19 from "nostr-tools/nip19";
-import { App, BACKUP_DISMISSED } from "../src/app.ts";
+import decodeQR from "qr/decode.js";
+import { App, BACKUP_DISMISSED, NSEC_WARNING } from "../src/app.ts";
 
 /** The account page itself (the chat's Account link); / opens the chat once the account is ready. */
 const ACCOUNT_URL = "https://app.maxplayer.ai/account";
@@ -122,6 +123,60 @@ test("Back up your account: the banner on the account page, Show nsec reveals ex
     if (saved === null) await new Promise((r) => setTimeout(r, 10));
   }
   assert.notEqual(saved, null, "marked saved in the store, so the banner stays away after a reload");
+});
+
+test("Show as QR code in Settings draws only the stored nsec, counts as a backup and hides on exit", async (t) => {
+  const { h, sk } = await linkedApp(null);
+  h.button("Settings").click();
+  assert.equal(h.qa("canvas").length, 0);
+  assert.ok(h.q<HTMLButtonElement>("#sign-out").disabled);
+  // happy-dom has no canvas backend. Capture the actual rectangles for a separate QR decoder.
+  const proto = Object.getPrototypeOf(h.env.doc.createElement("canvas"));
+  let data: Uint8ClampedArray;
+  t.mock.method(proto, "getContext", function (this: HTMLCanvasElement) {
+    const canvas = this;
+    return {
+      fillStyle: "",
+      fillRect(x: number, y: number, w: number, height: number) {
+        if (this.fillStyle === "white") data = new Uint8ClampedArray(canvas.width * canvas.height * 4);
+        for (let row = y; row < y + height; row++) {
+          for (let col = x; col < x + w; col++) {
+            const i = (row * canvas.width + col) * 4;
+            data.fill(this.fillStyle === "white" ? 255 : 0, i, i + 3);
+            data[i + 3] = 255;
+          }
+        }
+      },
+    };
+  });
+  h.button("Show as QR code").click();
+  const { width, height } = h.q<HTMLCanvasElement>(".nsec canvas");
+  assert.ok(decodeQR({ width, height, data: data! }) === nip19.nsecEncode(sk));
+  assert.equal(h.q(".nsec .warn").textContent, NSEC_WARNING);
+  assert.ok(!h.root.outerHTML.includes(nip19.nsecEncode(sk)));
+  assert.equal(h.qa("#backup-banner").length, 0);
+  assert.equal(h.q<HTMLButtonElement>("#sign-out").disabled, false);
+  h.button("Hide").click();
+  assert.equal(h.qa("canvas").length, 0);
+  h.button("Show as QR code").click();
+  h.button("Back").click();
+  assert.equal(h.qa("canvas").length, 0);
+  h.button("Settings").click();
+  h.button("Back up your account").click();
+  h.button("Show as QR code").click();
+  assert.ok(h.q(".nsec canvas"));
+  h.button("Done").click();
+  assert.equal(h.qa("canvas").length, 0);
+});
+
+test("an unavailable QR canvas does not count as a backup", async () => {
+  const { h } = await linkedApp(null);
+  h.button("Settings").click();
+  h.button("Show as QR code").click();
+  assert.ok(h.q("#backup-banner"));
+  assert.ok(h.q<HTMLButtonElement>("#sign-out").disabled);
+  h.button("Show nsec").click();
+  assert.ok(h.q("#nsec-field"));
 });
 
 test("Show nsec in Settings counts as a backup: the banner goes, and the key is marked saved", async () => {

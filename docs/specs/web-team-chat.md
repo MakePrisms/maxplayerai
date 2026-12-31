@@ -170,8 +170,9 @@ gates sign-out on a reveal or copy:
   it as is), followed by a line saying what it is and to keep it private.
 - **Show nsec.** A button that reveals the plain `nsec1…` in a read-only, selectable field with a
   Copy button next to it, for pasting into Buzz ("Use an existing key") or any other Nostr app.
-  It is hidden again when the person leaves the screen. A warning sits above it: anyone who has
-  this text can post as you; never paste it into a chat.
+  **Show as QR code** beside it encodes only the same nsec in the browser for a phone to scan.
+  Both formats count as a backup and disappear on Hide or when the person leaves the screen.
+  A warning sits above either format: anyone with the key can post as you; never share it.
 
 Settings keeps all three, so the nsec can be shown and copied any time. An extension key (§3.1
 item 1) has nothing to show or save; the page says the extension holds it.
