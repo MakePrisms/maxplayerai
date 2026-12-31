@@ -32,15 +32,17 @@
 //! `automatic_authentication(true)` explicitly as a drift guard, and a tooth pins the contract
 //! itself: a write refused with `auth-required:` must still land once auth completes.
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use nostr_sdk::prelude::{
-    Client, Event, Filter, Keys, Kind, RelayOptions, RelayPoolNotification, RelayUrl,
-    SubscriptionId,
+    Client, Event, EventId, Filter, Keys, Kind, Relay, RelayOptions, RelayPoolNotification,
+    RelayUrl, SubscriptionId,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::private_content::history_wire::WireHistory;
 use crate::relay_auth::{self, AuthWait};
 
 /// How long to wait for the socket and for the NIP-42 handshake on it.
@@ -76,6 +78,70 @@ const JOB_EVENTS_SUB_ID: &str = "maxplayer-buyer-jobs";
 /// Depth of the fan-out channel carrying job events to waiters. A waiter that falls behind sees
 /// `Lagged`, which is a re-check signal and NOT an error — see [`RelayHandle::subscribe_events`].
 const JOB_EVENT_CHANNEL_DEPTH: usize = 256;
+
+/// How many forwarded job events [`forward_job_events`] remembers, to forward each one once.
+const FORWARDED_EVENTS_KEPT: usize = 8192;
+
+/// The longest the shared connection may take to answer a job view's offer read before the view
+/// dials its own connection. A healthy relay answers in well under 100 ms. The time spent here
+/// comes out of the view's own budget, so it is also capped at a third of that budget.
+const SHARED_OFFER_WAIT: Duration = Duration::from_secs(2);
+
+/// Reads over the daemon's one long-lived connection, so a job view needs no dial and no sign-in
+/// of its own (#175).
+///
+/// Reads do not go through the actor's command queue: a publish may hold that queue for
+/// [`PUBLISH_TIMEOUT`]. Each read opens its own subscription id instead, so reads run beside
+/// writes and beside each other. Use it only on the daemon's runtime, which owns the client.
+#[derive(Clone)]
+pub(crate) struct SharedReads {
+    relay: Relay,
+    wire: WireHistory,
+}
+
+impl SharedReads {
+    pub(crate) fn relay(&self) -> &Relay {
+        &self.relay
+    }
+
+    pub(crate) fn wire(&self) -> &WireHistory {
+        &self.wire
+    }
+
+    /// The v2 offer `offer_id`, if this connection returns it promptly.
+    ///
+    /// `None` proves NOTHING. The connection may be down, or connected but dead, or the relay may
+    /// not hold the offer, or it is a legacy offer. The caller then reads on a connection of its
+    /// own, which stays the only path that may certify an offer absent (#602).
+    pub(crate) async fn v2_offer(
+        &self,
+        offer_id: EventId,
+        filter: Filter,
+        budget: Duration,
+    ) -> Option<Event> {
+        if !self.relay.is_connected() {
+            return None;
+        }
+        let read = crate::seller_node::stored_read::read_stored(
+            &self.relay,
+            vec![filter],
+            SHARED_OFFER_WAIT.min(budget / 3),
+        )
+        .await;
+        if let crate::seller_node::stored_read::StoredRead::Incomplete { reason, .. } = &read {
+            crate::opline!(
+                "buyer offer-read job={offer_id}: the shared connection did not answer ({}); \
+                 dialling a separate one",
+                crate::gateway::log_safe_text(reason)
+            );
+            return None;
+        }
+        read.into_events().into_iter().find(|event| {
+            event.id == offer_id
+                && crate::private_content::public_v2::value(event, "v") == Ok(Some("2"))
+        })
+    }
+}
 
 enum Command {
     Publish {
@@ -175,9 +241,16 @@ pub struct RelayHandle {
     tx: mpsc::Sender<Command>,
     relay_url: String,
     events: broadcast::Sender<Arc<Event>>,
+    /// `None` only for a handle with no connection behind it (tests).
+    reads: Option<SharedReads>,
 }
 
 impl RelayHandle {
+    /// Reads over this connection. See [`SharedReads`].
+    pub(crate) fn reads(&self) -> Option<&SharedReads> {
+        self.reads.as_ref()
+    }
+
     /// The relay this buyer is bound to.
     pub fn relay_url(&self) -> &str {
         &self.relay_url
@@ -271,7 +344,9 @@ impl RelayHandle {
 /// down. Only a malformed url or a relay the pool refuses to register fails here; those are
 /// configuration errors, not weather.
 pub async fn spawn(keys: Keys, relay_url: &str) -> Result<RelayHandle, RelayBootError> {
-    let client = crate::relay_transport::client(keys.clone());
+    // `relay_transport`'s client plus the frame ledger that a complete history read needs, so job
+    // views can be read over this connection too ([`SharedReads`]).
+    let (client, wire) = WireHistory::client(&keys);
     // Explicit, not inherited. The SDK's `auth-required:` resend is conditional on this being
     // true, and it fails SILENTLY if it is not — see the module doc.
     client.automatic_authentication(true);
@@ -293,6 +368,10 @@ pub async fn spawn(keys: Keys, relay_url: &str) -> Result<RelayHandle, RelayBoot
     let (tx, mut rx) = mpsc::channel::<Command>(64);
     let (events, _) = broadcast::channel::<Arc<Event>>(JOB_EVENT_CHANNEL_DEPTH);
     let owned_url = relay_url.to_owned();
+    let reads = SharedReads {
+        relay: relay.clone(),
+        wire,
+    };
 
     // The session task: bring the socket up, subscribe, then FAN OUT events for the rest of its
     // life. Commands are served by a sibling task rather than this one, because a publish may
@@ -361,6 +440,7 @@ pub async fn spawn(keys: Keys, relay_url: &str) -> Result<RelayHandle, RelayBoot
         tx,
         relay_url: relay_url.to_owned(),
         events,
+        reads: Some(reads),
     })
 }
 
@@ -403,8 +483,15 @@ async fn subscribe_job_events(client: &Client, buyer_pubkey: nostr_sdk::PublicKe
 /// No own-echo hazard exists on this path and it must stay that way: every kind here is
 /// SELLER-authored, so the buyer never needs to observe its own event — which a single client
 /// cannot do anyway. A future "did my own publish land" check must NOT be built on this stream.
+///
+/// It listens on the MESSAGE lane, not the SDK's event lane. The event lane announces an event only
+/// the first time this CLIENT sees it, on any subscription, and job views are read over this same
+/// client ([`SharedReads`]): a view that read a claim before its live copy arrived would silence
+/// the wake for every other waiter. The message lane carries every copy, so this function does the
+/// two things the event lane did: it drops frames that do not verify, and forwards each event once.
 async fn forward_job_events(client: &Client, events: broadcast::Sender<Arc<Event>>) {
     let mut notifications = client.notifications();
+    let mut forwarded = ForwardedEvents::default();
     loop {
         match notifications.recv().await {
             Ok(RelayPoolNotification::Message {
@@ -419,13 +506,16 @@ async fn forward_job_events(client: &Client, events: broadcast::Sender<Arc<Event
                      degrade to the safety re-check until a reconnect re-subscribes"
                 );
             }
-            Ok(RelayPoolNotification::Event {
-                subscription_id,
-                event,
+            Ok(RelayPoolNotification::Message {
+                message: nostr_sdk::RelayMessage::Event { subscription_id, event },
                 ..
-            }) if subscription_id.to_string() == JOB_EVENTS_SUB_ID => {
-                // A send failure means only that nobody is waiting right now — not a fault.
-                let _ = events.send(Arc::new(*event));
+            }) if subscription_id.as_str() == JOB_EVENTS_SUB_ID => {
+                // Verify BEFORE the id is remembered: a same-id twin must not hide the real event.
+                if !forwarded.contains(&event.id) && event.verify().is_ok() {
+                    forwarded.insert(event.id);
+                    // A send failure means only that nobody is waiting right now — not a fault.
+                    let _ = events.send(Arc::new(event.into_owned()));
+                }
             }
             Ok(_) => continue,
             // The notification stream ending means the pool is gone; so is this session.
@@ -437,6 +527,31 @@ async fn forward_job_events(client: &Client, events: broadcast::Sender<Arc<Event
                     "buyer relay: fell behind the relay notification stream, {missed} dropped; \
                      waiters recover via their safety re-check"
                 );
+            }
+        }
+    }
+}
+
+/// The ids of the last [`FORWARDED_EVENTS_KEPT`] forwarded job events. A repeat past that window
+/// only costs a waiter one extra look: a wake is never evidence.
+#[derive(Default)]
+struct ForwardedEvents {
+    ids: HashSet<EventId>,
+    order: VecDeque<EventId>,
+}
+
+impl ForwardedEvents {
+    fn contains(&self, id: &EventId) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn insert(&mut self, id: EventId) {
+        if self.ids.insert(id) {
+            self.order.push_back(id);
+            if self.order.len() > FORWARDED_EVENTS_KEPT
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.ids.remove(&oldest);
             }
         }
     }
@@ -941,6 +1056,7 @@ mod tests {
             tx,
             relay_url: "wss://example.invalid".to_owned(),
             events: broadcast::channel(1).0,
+            reads: None,
         };
 
         let outer = Duration::from_secs(600);

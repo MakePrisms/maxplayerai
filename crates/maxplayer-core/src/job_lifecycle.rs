@@ -32,6 +32,12 @@ use crate::{buyer_fund, payment_wallet};
 const JOBS_DIR: &str = "jobs";
 /// Per-relay-fetch budget. Kept well under [`WAIT_FOR_CAP_SECS`] / MCP tool deadline.
 const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 5;
+/// Whole-view budget of a `get_job` WITHOUT `wait_for`: one read, no later pass to recover on.
+/// [`fetch_job_view_async`] spends it across the connect, the offer read and three to five serial
+/// history reads, so 5 s failed every v2 view on a relay answering in a little over a second per
+/// REQ. With a private offer's sync on top ([`private_sync_budget`]) the read ends within 12 s,
+/// inside the 15 s MCP tool deadline.
+const SINGLE_READ_TIMEOUT_SECS: u64 = 8;
 /// Re-exported so this module's own callers (and `buyer`) keep their existing path. The constant
 /// itself lives in an UNGATED module because the MCP tool table needs it without `wallet`.
 pub use crate::long_poll::WAIT_FOR_CAP_SECS;
@@ -1309,8 +1315,9 @@ pub fn get_job(home: &MaxplayerHome, request: GetJobRequest) -> Result<JobView, 
 /// [`get_job_awaiting_events_async`].
 ///
 /// `wait_for` is capped at [`WAIT_FOR_CAP_SECS`]. Cap-hit with condition unmet returns
-/// `pending: true` (re-poll) — never an error. Same timing bound as the events variant: the cap
-/// plus at most one [`MIN_WAIT_READ`] view read.
+/// `pending: true` (re-poll). A relay read that fails mid-wait is retried until the cap, as in the
+/// events variant ([`WaitReads`]). Same timing bound too: the cap plus at most one
+/// [`MIN_WAIT_READ`] view read.
 pub async fn get_job_async(
     home: &MaxplayerHome,
     request: GetJobRequest,
@@ -1319,8 +1326,9 @@ pub async fn get_job_async(
     let fetch_timeout = Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS);
 
     let Some(wait_for) = request.wait_for else {
+        let single_read = Duration::from_secs(SINGLE_READ_TIMEOUT_SECS);
         let mut view =
-            fetch_job_view_async(home, &keys, &request.job_id, fetch_timeout, now_unix()).await?;
+            fetch_job_view_async(home, &keys, &request.job_id, single_read, now_unix()).await?;
         view.pending = false;
         maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
         return Ok(view);
@@ -1334,18 +1342,20 @@ pub async fn get_job_async(
 
     // Same shape as `get_job_awaiting_events_async`: every pass reads with a floored window, and
     // the loop ends right after the read that found the deadline passed.
+    let mut reads = WaitReads::default();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let this_fetch = wait_read_window(fetch_timeout, remaining);
-        let mut view =
-            fetch_job_view_async(home, &keys, &request.job_id, this_fetch, now_unix()).await?;
-        if view_is_ready(&view, wait_for) {
+        let read_at = now_unix();
+        let read = fetch_job_view_async(home, &keys, &request.job_id, this_fetch, read_at).await;
+        if let Some(mut view) = reads.record(read, read_at, wait_for)? {
             view.pending = false;
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
             return Ok(view);
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
+            let (mut view, _) = reads.finish()?;
             view.pending = true;
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
             return Ok(view);
@@ -1381,6 +1391,67 @@ fn wait_read_window(fetch_timeout: Duration, remaining: Duration) -> Duration {
     fetch_timeout.min(remaining.max(MIN_WAIT_READ))
 }
 
+/// What the view reads of one `wait_for` long-poll have said so far.
+///
+/// A v2 history read fails CLOSED: when it does not reach its `EOSE` in time the whole view is an
+/// `Err` ("lifecycle history incomplete"), because a partial list must never pass for a full one.
+/// That error is about ONE read, not about the job, so it must not end a wait that still has time:
+/// the caller would take a job its seller is still working on for a failed one. The wait keeps the
+/// newest view that did read, tries again until its cap, and reports the relay error only when no
+/// read succeeded at all.
+#[derive(Default)]
+struct WaitReads {
+    /// The newest view that read, with the time its read began.
+    last_view: Option<(JobView, u64)>,
+    /// The newest relay error; `None` until a read fails.
+    last_error: Option<JobLifecycleError>,
+}
+
+impl WaitReads {
+    /// Record one read. `Ok(Some(view))` when the wait is over because the job is ready, `Ok(None)`
+    /// to keep waiting, `Err` for an error another read cannot fix (anything but a relay one).
+    fn record(
+        &mut self,
+        read: Result<JobView, JobLifecycleError>,
+        read_at: u64,
+        wait_for: WaitFor,
+    ) -> Result<Option<JobView>, JobLifecycleError> {
+        match read {
+            Ok(view) if view_is_ready(&view, wait_for) => Ok(Some(view)),
+            Ok(view) => {
+                self.last_view = Some((view, read_at));
+                Ok(None)
+            }
+            Err(error @ JobLifecycleError::Relay(_)) => {
+                self.last_error = Some(error);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The wait ran out: the newest view that read and when that read began, else the relay error.
+    fn finish(self) -> Result<(JobView, u64), JobLifecycleError> {
+        match (self.last_view, self.last_error) {
+            (Some((view, read_at)), error) => {
+                // The caller gets the older view as `pending` and reads again; if the relay still
+                // fails, that call returns the error. Name it here for the operator.
+                if let Some(error) = error {
+                    crate::opline!(
+                        "get_job {}: at least one read of this wait failed ({}); returning the \
+                         newest view that read",
+                        view.job_id,
+                        gateway::log_safe_text(&error.to_string())
+                    );
+                }
+                Ok((view, read_at))
+            }
+            (None, Some(error)) => Err(error),
+            (None, None) => Err(JobLifecycleError::Relay("the wait made no relay read".into())),
+        }
+    }
+}
+
 /// How long a subscription-driven wait will sit before re-reading the view anyway.
 ///
 /// This is a BACKSTOP, not the mechanism. Events resolve the wait in milliseconds; this only bounds
@@ -1414,23 +1485,35 @@ pub async fn get_job_awaiting_events_async(
 }
 
 /// [`get_job_awaiting_events_async`], plus when the relay read the returned view comes from began
-/// (unix seconds, taken just before that read; with `wait_for`, the LAST read of the wait). The
-/// read started no earlier than this. A missing result proves absence at this time only on a
+/// (unix seconds, taken just before that read; with `wait_for`, the last read of the wait that
+/// SUCCEEDED, see [`WaitReads`]). The read started no earlier than this. A missing result proves absence at this time only on a
 /// confirmed read (`read_confirmed`) that found a v2 offer, whose history read fails the view rather
 /// than return a partial list; `read_confirmed` alone, an absent offer or a legacy v1 offer prove
 /// nothing (see [`JobView::read_confirmed`]).
 pub async fn get_job_awaiting_events_read_at_async(
     home: &MaxplayerHome,
     request: GetJobRequest,
+    events: tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+) -> Result<(JobView, u64), JobLifecycleError> {
+    get_job_over_shared_async(home, request, events, None).await
+}
+
+/// [`get_job_awaiting_events_read_at_async`], reading over the daemon's own relay connection when
+/// `shared` is given (see [`fetch_job_view_over_async`]).
+pub(crate) async fn get_job_over_shared_async(
+    home: &MaxplayerHome,
+    request: GetJobRequest,
     mut events: tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+    shared: Option<&crate::buyer::relay::SharedReads>,
 ) -> Result<(JobView, u64), JobLifecycleError> {
     let keys = buyer_keys(home)?;
     let fetch_timeout = Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS);
 
     let Some(wait_for) = request.wait_for else {
+        let single_read = Duration::from_secs(SINGLE_READ_TIMEOUT_SECS);
         let read_at = now_unix();
         let mut view =
-            fetch_job_view_async(home, &keys, &request.job_id, fetch_timeout, read_at).await?;
+            fetch_job_view_over_async(home, shared, &keys, &request.job_id, single_read, read_at).await?;
         view.pending = false;
         maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
         return Ok((view, read_at));
@@ -1442,25 +1525,50 @@ pub async fn get_job_awaiting_events_read_at_async(
         .min(WAIT_FOR_CAP_SECS);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_cap_secs);
 
+    let mut reads = WaitReads::default();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let this_fetch = wait_read_window(fetch_timeout, remaining);
         let read_at = now_unix();
-        let mut view =
-            fetch_job_view_async(home, &keys, &request.job_id, this_fetch, read_at).await?;
-        if view_is_ready(&view, wait_for) {
+        let read =
+            fetch_job_view_over_async(home, shared, &keys, &request.job_id, this_fetch, read_at).await;
+        let read_failed = read.is_err();
+        if let Some(mut view) = reads.record(read, read_at, wait_for)? {
             view.pending = false;
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
             return Ok((view, read_at));
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
+            let (mut view, read_at) = reads.finish()?;
             view.pending = true;
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
             return Ok((view, read_at));
         }
-        await_job_event(&mut events, &request.job_id, remaining.min(SAFETY_RECHECK)).await;
+        pause_before_reread(&mut events, &request.job_id, remaining, read_failed).await;
     }
+}
+
+/// The pause between two reads of an event-driven wait: until an event for the job arrives, at most
+/// [`SAFETY_RECHECK`] and at most the time `remaining`.
+///
+/// After a FAILED read it first waits [`WAIT_POLL_INTERVAL`]. A read can fail at once (a refused
+/// sign-in, a malformed relay url) and [`await_job_event`] can return at once (a closed or lagged
+/// fan-out), so without this pause the two together would retry in a tight loop until the cap. An
+/// event that arrives meanwhile stays queued in `events` and ends the wait right after it.
+async fn pause_before_reread(
+    events: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+    job_id: &str,
+    remaining: Duration,
+    read_failed: bool,
+) {
+    let mut window = remaining;
+    if read_failed {
+        let backoff = window.min(WAIT_POLL_INTERVAL);
+        tokio::time::sleep(backoff).await;
+        window -= backoff;
+    }
+    await_job_event(events, job_id, window.min(SAFETY_RECHECK)).await;
 }
 
 /// Wait until an event referencing `job_id` arrives, the window elapses, or the fan-out reports we
@@ -3773,67 +3881,47 @@ fn serialize_accepted_view<S: serde::Serializer>(bind: &Option<AcceptedBind>, se
     serde::Serialize::serialize(&view,serializer)
 }
 
-/// Read one job's offer + claims + results from the relay, with claim liveness derived
-/// against `now` (a `processing` claim past the offer deadline is EXPIRED, not live). Exposed
-/// `pub(crate)` so the seller daemon can run the backfill money-safety pre-claim check
-/// (already-delivered / live-claimed-by-another) without duplicating the relay read.
-///
-/// `timeout` is ONE wall-clock budget for the relay reads of this view, not a per-REQ window: the
-/// connect wait, offer read, liveness probe, offer recheck and claim/result (or v2 history) reads
-/// each get the time left, never less than [`VIEW_SUB_READ_FLOOR`]. The outbox flush/backfill of a
-/// private offer (run first for a locally queued one, or after the reads for one the relay
-/// returned that this home has no record of) is not charged to that budget: it gets its own
-/// [`private_sync_budget`], half of `timeout`, so a whole view read takes at most 1.5 x `timeout`
-/// plus a few floors.
-pub(crate) async fn fetch_job_view_async(
+/// The relay events one job view is built from.
+struct ViewEvents {
+    offer_events: Vec<nostr_sdk::Event>,
+    /// See [`JobView::read_confirmed`].
+    read_confirmed: bool,
+    feedback_events: Vec<nostr_sdk::Event>,
+    result_events: Vec<nostr_sdk::Event>,
+    v2_awards: Vec<nostr_sdk::Event>,
+}
+
+/// The offer, claim/feedback and result filters of one job view. Every one carries the
+/// `#t=maxplayer` namespace guard, so a foreign event squatting a maxplayer kind is never returned.
+fn view_filters(
+    offer_id: nostr_sdk::EventId,
+) -> (nostr_sdk::Filter, nostr_sdk::Filter, nostr_sdk::Filter) {
+    use nostr_sdk::prelude::{Filter, Kind};
+    let offer = Filter::new()
+        .id(offer_id)
+        .kind(Kind::Custom(JOB_OFFER_KIND))
+        .hashtag(gateway::MAXPLAYER_TAG);
+    let feedback = Filter::new()
+        .kinds([Kind::Custom(JOB_CLAIM_KIND), Kind::Custom(JOB_FEEDBACK_KIND)])
+        .hashtag(gateway::MAXPLAYER_TAG)
+        .event(offer_id);
+    let result = Filter::new()
+        .kind(Kind::Custom(JOB_RESULT_KIND))
+        .hashtag(gateway::MAXPLAYER_TAG)
+        .event(offer_id);
+    (offer, feedback, result)
+}
+
+/// Dial, sign in and read everything a job view needs, then disconnect. This is the only path that
+/// may certify an offer absent, and the only one that reads a legacy (pre-v2) job.
+async fn read_view_on_own_connection(
     home: &MaxplayerHome,
     keys: &nostr_sdk::Keys,
+    offer_id: nostr_sdk::EventId,
     job_id: &str,
     timeout: Duration,
-    now: u64,
-) -> Result<JobView, JobLifecycleError> {
-    use nostr_sdk::prelude::{EventId, Filter, Kind};
-
-    let offer_id = EventId::from_hex(job_id)
-        .map_err(|error| JobLifecycleError::Input(format!("job_id: {error}")))?;
-
-    // A locally queued private offer may not have reached the relay yet. Retry
-    // publication before any absence decision; retain its exact signed identity.
-    let mut local_private = crate::seller_node::privacy::known(home, &keys.public_key().to_hex(), job_id)
-        .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
-    // Bounded by `private_sync_budget`: cutting it short is safe (unsent copies stay in the
-    // outbox, the backfill cursor keeps only finished windows) and the relay reads below then
-    // decide, an absent offer reading as pending and unconfirmed.
-    if let Some((ctx, _)) = &mut local_private {
-        let budget = private_sync_budget(timeout);
-        let sync = async {
-            let mut transport = crate::private_content::session::AuthenticatedContentRelay::connect(
-                keys,
-                &home.config.relay_url,
-            )
-            .await
-            .ok()?;
-            let _ = crate::private_content::session::flush(&mut ctx.store, keys, &mut transport, 64)
-                .await;
-            let refreshed = transport.backfill(&mut ctx.store, keys, now).await;
-            transport.disconnect().await;
-            Some(refreshed)
-        };
-        match tokio::time::timeout(budget, sync).await {
-            Ok(Some(refreshed)) => {
-                refreshed.map_err(|e| JobLifecycleError::Relay(e.to_string()))?;
-            }
-            Ok(None) => {}
-            Err(_) => crate::opline!(
-                "buyer private offer {job_id}: outbox flush/backfill did not finish within {}ms; reading the relay anyway (retried next read)",
-                budget.as_millis()
-            ),
-        }
-    }
-    // The budget starts AFTER the private-offer pre-step above: that step keeps its own I/O
-    // bounds, and charging it to this budget could leave the relay reads below only the floor,
-    // the empty-view symptom the long-poll window exists to prevent.
-    let read_deadline = tokio::time::Instant::now() + timeout;
+    read_deadline: tokio::time::Instant,
+) -> Result<ViewEvents, JobLifecycleError> {
     let left = || view_read_left(read_deadline);
     let (client, history_wire) = crate::private_content::history_wire::WireHistory::client(keys);
     // Same discipline as `award_presence_async` / `presence_of_filter`: auto-auth ON so a
@@ -3854,12 +3942,7 @@ pub(crate) async fn fetch_job_view_async(
         .wait_for_connection(RELAY_CONNECT_WAIT.min(left()))
         .await;
 
-    // Every fetch filter carries the `#t=maxplayer` namespace guard so a foreign event squatting a
-    // maxplayer kind is never returned.
-    let offer_filter = Filter::new()
-        .id(offer_id)
-        .kind(Kind::Custom(JOB_OFFER_KIND))
-        .hashtag(gateway::MAXPLAYER_TAG);
+    let (offer_filter, feedback_filter, result_filter) = view_filters(offer_id);
 
     // ── The OFFER read is the SOLE evidence that may certify offer-ABSENCE (#291, #602).
     //
@@ -3948,14 +4031,6 @@ pub(crate) async fn fetch_job_view_async(
     // Claims (processing) and feedback (error) are distinct kinds — fetch both so the claim view
     // surfaces both. These reads are informational for the view (liveness, accept, delivery); they
     // run AFTER `read_confirmed` above precisely so they can never certify offer-absence (#602).
-    let feedback_filter = Filter::new()
-        .kinds([Kind::Custom(JOB_CLAIM_KIND), Kind::Custom(JOB_FEEDBACK_KIND)])
-        .hashtag(gateway::MAXPLAYER_TAG)
-        .event(offer_id);
-    let result_filter = Filter::new()
-        .kind(Kind::Custom(JOB_RESULT_KIND))
-        .hashtag(gateway::MAXPLAYER_TAG)
-        .event(offer_id);
     let v2_offer = offer_events.iter().find(|event| event.id == offer_id
         && crate::private_content::public_v2::value(event, "v") == Ok(Some("2")));
     // No offer and no answer to the liveness probe: the relay is not serving this session, and
@@ -3986,12 +4061,131 @@ pub(crate) async fn fetch_job_view_async(
         let (feedback, results) = lists?;
         (feedback, results, Vec::new())
     };
+    client.disconnect().await;
+    Ok(ViewEvents {
+        offer_events,
+        read_confirmed,
+        feedback_events,
+        result_events,
+        v2_awards,
+    })
+}
+
+/// Read one job's offer + claims + results from the relay, with claim liveness derived
+/// against `now` (a `processing` claim past the offer deadline is EXPIRED, not live). Exposed
+/// `pub(crate)` so the seller daemon can run the backfill money-safety pre-claim check
+/// (already-delivered / live-claimed-by-another) without duplicating the relay read.
+///
+/// `timeout` is ONE wall-clock budget for the relay reads of this view, not a per-REQ window: the
+/// connect wait, offer read, liveness probe, offer recheck and claim/result (or v2 history) reads
+/// each get the time left, never less than [`VIEW_SUB_READ_FLOOR`]. The outbox flush/backfill of a
+/// private offer (run first for a locally queued one, or after the reads for one the relay
+/// returned that this home has no record of) is not charged to that budget: it gets its own
+/// [`private_sync_budget`], half of `timeout`, so a whole view read takes at most 1.5 x `timeout`
+/// plus a few floors.
+pub(crate) async fn fetch_job_view_async(
+    home: &MaxplayerHome,
+    keys: &nostr_sdk::Keys,
+    job_id: &str,
+    timeout: Duration,
+    now: u64,
+) -> Result<JobView, JobLifecycleError> {
+    fetch_job_view_over_async(home, None, keys, job_id, timeout, now).await
+}
+
+/// [`fetch_job_view_async`], over the daemon's own relay connection when `shared` is given and
+/// returns the job's v2 offer. That saves the dial and the sign-in (#175). In every other case
+/// (connection down or silent, offer not found, legacy offer) the view is read on a connection of
+/// its own, by the unchanged [`read_view_on_own_connection`], in the time left of `timeout`.
+pub(crate) async fn fetch_job_view_over_async(
+    home: &MaxplayerHome,
+    shared: Option<&crate::buyer::relay::SharedReads>,
+    keys: &nostr_sdk::Keys,
+    job_id: &str,
+    timeout: Duration,
+    now: u64,
+) -> Result<JobView, JobLifecycleError> {
+    use nostr_sdk::prelude::EventId;
+
+    let offer_id = EventId::from_hex(job_id)
+        .map_err(|error| JobLifecycleError::Input(format!("job_id: {error}")))?;
+
+    // A locally queued private offer may not have reached the relay yet. Retry
+    // publication before any absence decision; retain its exact signed identity.
+    let mut local_private = crate::seller_node::privacy::known(home, &keys.public_key().to_hex(), job_id)
+        .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
+    // Bounded by `private_sync_budget`: cutting it short is safe (unsent copies stay in the
+    // outbox, the backfill cursor keeps only finished windows) and the relay reads below then
+    // decide, an absent offer reading as pending and unconfirmed.
+    if let Some((ctx, _)) = &mut local_private {
+        let budget = private_sync_budget(timeout);
+        let sync = async {
+            let mut transport = crate::private_content::session::AuthenticatedContentRelay::connect(
+                keys,
+                &home.config.relay_url,
+            )
+            .await
+            .ok()?;
+            let _ = crate::private_content::session::flush(&mut ctx.store, keys, &mut transport, 64)
+                .await;
+            let refreshed = transport.backfill(&mut ctx.store, keys, now).await;
+            transport.disconnect().await;
+            Some(refreshed)
+        };
+        match tokio::time::timeout(budget, sync).await {
+            Ok(Some(refreshed)) => {
+                refreshed.map_err(|e| JobLifecycleError::Relay(e.to_string()))?;
+            }
+            Ok(None) => {}
+            Err(_) => crate::opline!(
+                "buyer private offer {job_id}: outbox flush/backfill did not finish within {}ms; reading the relay anyway (retried next read)",
+                budget.as_millis()
+            ),
+        }
+    }
+    // The budget starts AFTER the private-offer pre-step above: that step keeps its own I/O
+    // bounds, and charging it to this budget could leave the relay reads below only the floor,
+    // the empty-view symptom the long-poll window exists to prevent.
+    let read_deadline = tokio::time::Instant::now() + timeout;
+    let left = || view_read_left(read_deadline);
+    let shared_offer = match shared {
+        Some(shared) => shared
+            .v2_offer(offer_id, view_filters(offer_id).0, left())
+            .await
+            .map(|offer| (shared, offer)),
+        None => None,
+    };
+    // Both reads are boxed: callers await this deep inside large futures, and held inline the two
+    // of them overflow a 2 MiB worker stack in a debug build.
+    let ViewEvents {
+        offer_events,
+        read_confirmed,
+        feedback_events,
+        result_events,
+        v2_awards,
+    } = if let Some((shared, offer)) = shared_offer {
+        let (_, feedback_filter, result_filter) = view_filters(offer_id);
+        let (feedback_events, result_events, v2_awards) = Box::pin(fetch_v2_history(
+            home, shared.wire(), shared.relay(), &offer, feedback_filter, result_filter, left(),
+        ))
+        .await?;
+        ViewEvents {
+            offer_events: vec![offer],
+            // The relay returned the offer, so the offer read was answered.
+            read_confirmed: true,
+            feedback_events,
+            result_events,
+            v2_awards,
+        }
+    } else {
+        Box::pin(read_view_on_own_connection(home, keys, offer_id, job_id, timeout, read_deadline))
+            .await?
+    };
 
     if let Some(event) = offer_events.iter().find(|e| e.id == offer_id) {
         let draft = event_to_draft(event);
         if first_tag_value(&draft.tags, "visibility") == Some("private") {
             let awards = v2_awards;
-            client.disconnect().await;
             let mut context = if let Some((context, _)) = local_private.take() { context } else {
                 let mut context = crate::private_content::channel::ContentContext::open(home, &keys.public_key().to_hex())
                     .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
@@ -4029,7 +4223,6 @@ pub(crate) async fn fetch_job_view_async(
     if let Some(original)=offer_events.iter().find(|e|e.id==offer_id) {
         if event_to_draft(original).tags.iter().any(|t|t.0.as_slice()==["v","2"])
             && !crate::private_content::public_v2::is_public(original) {
-            client.disconnect().await;
             return Err(JobLifecycleError::Input("invalid v2 offer visibility; refusing legacy fallback".into()));
         }
     }
@@ -4040,7 +4233,6 @@ pub(crate) async fn fetch_job_view_async(
         crate::private_content::public_v2::Context::open(home).and_then(|mut ctx|ctx.remember(original,original))
             .map_err(|e|JobLifecycleError::Input(e.to_string()))?;
     }
-    client.disconnect().await;
     if let Some((mut context, original)) = local_private {
         if !offer_events.iter().any(|event| event.id == offer_id) {
             let mut view = private_view_from_events(home, &mut context, &original, Vec::new(), Vec::new(), Vec::new(), now)?;
@@ -4227,17 +4419,11 @@ async fn fetch_v2_history(
     let err = |e: crate::private_content::Error| JobLifecycleError::Relay(e.to_string());
     let read_deadline = tokio::time::Instant::now() + timeout;
     let timeout = || view_read_left(read_deadline);
-    let mut feedback = history::fetch(wire, relay, feedback_filter, timeout())
-        .await
-        .map_err(err)?;
     let award_filter = Filter::new()
         .kind(Kind::Custom(JOB_AWARD_KIND))
         .author(offer.pubkey)
         .hashtag(gateway::MAXPLAYER_TAG)
         .event(offer.id);
-    let mut awards = history::fetch(wire, relay, award_filter.clone(), timeout())
-        .await
-        .map_err(err)?;
     // Locally signed/validated selection evidence survives relay pruning and
     // protects open-pool trades without trusting arbitrary result authors.
     let store_path = home.root.join(if public::is_public(offer) {
@@ -4245,27 +4431,43 @@ async fn fetch_v2_history(
     } else {
         "private-content.sqlite"
     });
-    let mut selected_seller = offer.tags.public_keys().next().copied();
-    if store_path.exists() {
-        let store = crate::private_content::store::ContentStore::open(&store_path).map_err(err)?;
-        if let Some((claim, award)) = store.selection(&offer.id.to_hex()).map_err(err)? {
-            selected_seller = selected_seller.or(Some(claim.pubkey));
-            if !feedback.iter().any(|c| c.id == claim.id) {
-                feedback.push(claim);
-            }
-            if !awards.iter().any(|a| a.id == award.id) {
-                awards.push(award);
-            }
-        }
-    }
+    let selection = if store_path.exists() {
+        crate::private_content::store::ContentStore::open(&store_path)
+            .and_then(|store| store.selection(&offer.id.to_hex()))
+            .map_err(err)?
+    } else {
+        None
+    };
     // Narrow only with offer-authenticated target or locally validated selection.
     // Pagination still handles a selected author's own full history conservatively.
+    let selected_seller = offer
+        .tags
+        .public_keys()
+        .next()
+        .copied()
+        .or_else(|| selection.as_ref().map(|(claim, _)| claim.pubkey));
     if let Some(seller) = selected_seller {
         result_filter = result_filter.author(seller);
     }
-    let results = history::fetch(wire, relay, result_filter, timeout())
-        .await
-        .map_err(err)?;
+    // No list needs another one to build its filter, so the three go out together and cost one
+    // round trip. `join!`, not `try_join!`: each read closes its own subscription before the
+    // first error is returned.
+    let (feedback, awards, results) = tokio::join!(
+        history::fetch(wire, relay, feedback_filter, timeout()),
+        history::fetch(wire, relay, award_filter.clone(), timeout()),
+        history::fetch(wire, relay, result_filter, timeout()),
+    );
+    let mut feedback = feedback.map_err(err)?;
+    let mut awards = awards.map_err(err)?;
+    let results = results.map_err(err)?;
+    if let Some((claim, award)) = selection {
+        if !feedback.iter().any(|c| c.id == claim.id) {
+            feedback.push(claim);
+        }
+        if !awards.iter().any(|a| a.id == award.id) {
+            awards.push(award);
+        }
+    }
     let missing: std::collections::BTreeSet<_> = results
         .iter()
         .filter(|r| {
@@ -7328,6 +7530,11 @@ mod tests {
         /// Set `stalled` at the first by-id OFFER REQ at or after this instant, so the stall begins
         /// at the start of a view read rather than in the middle of one.
         stall_from: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+        /// Hold every REQ that is NOT a by-id offer read and arrives inside this span: the offer is
+        /// served, the history reads behind it never end.
+        history_stall: std::sync::Arc<
+            std::sync::Mutex<Option<(tokio::time::Instant, tokio::time::Instant)>>,
+        >,
         /// When each by-id OFFER REQ (first read or recheck) reached the relay.
         offer_reads: std::sync::Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
     }
@@ -7367,6 +7574,12 @@ mod tests {
                         self.control
                             .stalled
                             .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                } else {
+                    let now = tokio::time::Instant::now();
+                    let span = *self.control.history_stall.lock().unwrap();
+                    if span.is_some_and(|(from, until)| from <= now && now < until) {
+                        std::future::pending::<()>().await;
                     }
                 }
                 if self
@@ -7536,8 +7749,8 @@ mod tests {
     //
     // The relay answers normally, then from the first view read that starts after 5.5 s it holds
     // every REQ forever, offer read first. That read starts with about 4 s left on the wait. (A
-    // stall that begins AFTER an answered v2 offer read fails the history read with an error
-    // instead; that fail-closed path is documented on `JobView::read_confirmed`.) That window must bound the WHOLE view read (connect, offer,
+    // stall that begins AFTER an answered v2 offer read fails that view read instead: see
+    // `a_failed_history_read_does_not_end_a_wait`.) That window must bound the WHOLE view read (connect, offer,
     // probe, recheck, claim/result reads), and the claim/result reads must be skipped once the
     // relay failed to answer both the offer read and the liveness probe.
     //
@@ -7592,6 +7805,121 @@ mod tests {
                 "{wait_loop:?}: wait took {elapsed:?}, past the {bound:?} bound (MCP tool deadline 15 s)"
             );
         }
+    }
+
+    // A read that fails at once and a fan-out that returns at once (closed) must not add up to a
+    // tight retry loop. A read that succeeded keeps waking on the event alone.
+    // BITE: ignore `read_failed` in `pause_before_reread`.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_not_retried_without_a_pause() {
+        let (tx, events) = tokio::sync::broadcast::channel(1);
+        drop(tx);
+        let waited = |remaining, read_failed| {
+            let mut events = events.resubscribe();
+            async move {
+                let start = tokio::time::Instant::now();
+                pause_before_reread(&mut events, "job", remaining, read_failed).await;
+                start.elapsed()
+            }
+        };
+        let left = Duration::from_secs(9);
+        assert!(waited(left, true).await >= WAIT_POLL_INTERVAL);
+        assert!(waited(left, false).await < WAIT_POLL_INTERVAL);
+        // Never past the wait's cap.
+        let short = Duration::from_millis(50);
+        assert!(waited(short, true).await < WAIT_POLL_INTERVAL);
+    }
+
+    // TOOTH — user report rpt_…SEPQZ4M9, #1383 part C: `get_job(wait_for=…)` returned `job lifecycle
+    // relay: lifecycle history incomplete` for jobs whose seller was still working. The relay here
+    // serves the offer but holds the history reads behind it for part of the wait:
+    // - "recovers": held for the first 4 s, so the first view read fails; a later one must be made
+    //   and answer.
+    // - "stays down": the first view read is answered, every later one fails. The wait must return
+    //   the view it did read, still `pending`.
+    // - "never read": no view read is answered, so nothing is known and the error is the answer.
+    //
+    // BITE: propagate the read's error with `?` in either loop and both `Ok` cases fail for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_history_read_does_not_end_a_wait() {
+        let far = Duration::from_secs(3_600);
+        let wait = |wait_loop: WaitLoop, from: Duration, until: Duration, cap_secs: u64| async move {
+            let (_relay, root, home, job_id, control) =
+                slow_relay_with_an_unready_job("wait-history-stall", Duration::ZERO).await;
+            let started = tokio::time::Instant::now();
+            *control.history_stall.lock().unwrap() = Some((started + from, started + until));
+            let request = GetJobRequest {
+                job_id: job_id.clone(),
+                wait_for: Some(WaitFor::Result),
+                timeout_secs: Some(cap_secs),
+                include_display_names: false,
+            };
+            let view = run_wait(wait_loop, &home, request).await;
+            let elapsed = started.elapsed();
+            let _ = std::fs::remove_dir_all(&root);
+            let bound = Duration::from_secs(cap_secs) + MIN_WAIT_READ + Duration::from_secs(1);
+            assert!(elapsed <= bound, "{wait_loop:?}: took {elapsed:?}, past {bound:?}");
+            (view, job_id, control.offer_reads().len())
+        };
+        for wait_loop in [WaitLoop::Events, WaitLoop::Poll] {
+            let (recovers, stays_down, never_read) = tokio::join!(
+                wait(wait_loop, Duration::ZERO, Duration::from_secs(4), WAIT_FOR_CAP_SECS),
+                wait(wait_loop, Duration::from_secs(2), far, 4),
+                wait(wait_loop, Duration::ZERO, far, 2),
+            );
+            for (case, (view, job_id, offer_reads)) in
+                [("recovers", recovers), ("stays down", stays_down)]
+            {
+                let view = view.unwrap_or_else(|error| {
+                    panic!("{wait_loop:?}, {case}: one failed read ended the wait: {error}")
+                });
+                assert!(view.pending, "{wait_loop:?}, {case}: no result was published");
+                assert_eq!(
+                    view.offer.as_ref().map(|offer| offer.event_id.as_str()),
+                    Some(job_id.as_str()),
+                    "{wait_loop:?}, {case}: the answered read must be the one returned"
+                );
+                assert_eq!(view.claims.len(), 1, "{wait_loop:?}, {case}: its claim list too");
+                assert!(offer_reads >= 2, "{wait_loop:?}, {case}: {offer_reads} view read(s)");
+            }
+            let (view, ..) = never_read;
+            assert!(
+                matches!(view, Err(JobLifecycleError::Relay(_))),
+                "{wait_loop:?}: a wait that read nothing must not invent a view"
+            );
+        }
+    }
+
+    // TOOTH — the same report on a `get_job` without `wait_for`: one read, nothing to retry on. The
+    // relay is slow, not down: 1.4 s per REQ, and a v2 view takes four (offer, claims, awards,
+    // results), so the read needs about 5.6 s.
+    //
+    // BITE: give the single read `DEFAULT_FETCH_TIMEOUT_SECS` again and it fails with "lifecycle
+    // history incomplete".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_single_read_survives_a_slow_relay() {
+        let (_relay, root, home, job_id, _control) =
+            slow_relay_with_an_unready_job("single-read-slow", Duration::from_millis(1_400)).await;
+        let request = || GetJobRequest {
+            job_id: job_id.clone(),
+            wait_for: None,
+            timeout_secs: None,
+            include_display_names: false,
+        };
+        let (_tx, rx) = tokio::sync::broadcast::channel(8);
+        let (events, poll) = tokio::join!(
+            get_job_awaiting_events_async(&home, request(), rx),
+            get_job_async(&home, request()),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, view) in [("events", events), ("poll", poll)] {
+            let view = view.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(view.offer.is_some() && view.read_confirmed, "{name}: offer not read");
+            assert_eq!(view.claims.len(), 1, "{name}: claim not read");
+        }
+        // The worst case (a private offer's sync on top) stays inside the 15 s MCP tool deadline.
+        let single = Duration::from_secs(SINGLE_READ_TIMEOUT_SECS);
+        assert!(single + private_sync_budget(single) <= Duration::from_secs(12));
     }
 
     // TOOTH — a locally queued private offer runs an outbox flush/backfill before the relay reads.

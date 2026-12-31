@@ -79,6 +79,11 @@ impl WireHistory {
     }
 
     fn observe(&self, url: &str, text: &str) {
+        // The daemon's connection also carries everything that is not a history read. A page is
+        // registered before its REQ goes out, so with none open no frame can belong to one.
+        if self.0.lock().expect("history wire lock").is_empty() {
+            return;
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             self.failed(url);
             return;
