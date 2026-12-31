@@ -21,7 +21,7 @@ pub enum ClientError {
     NotRunning(String),
     /// Transport / framing failure.
     Io(String),
-    /// No reply within the timeout a caller set ([`status_within`]).
+    /// No reply within the timeout a caller set ([`call_within`]).
     Timeout(String),
     /// The response could not be decoded.
     Decode(String),
@@ -95,12 +95,23 @@ pub fn status(sock_path: impl AsRef<Path>) -> Result<Response, ClientError> {
 /// [`status`] that gives up after `timeout` on each read and write, for a caller that must not hang
 /// on a wedged daemon (`maxplayer doctor`).
 pub fn status_within(sock_path: impl AsRef<Path>, timeout: std::time::Duration) -> Result<Response, ClientError> {
+    call_within(sock_path, "status", json!({}), timeout)
+}
+
+/// [`call`] that gives up after `timeout` on each read and write (`maxplayer job watch`, whose exit
+/// is what wakes its caller: a hang there would never be noticed).
+pub fn call_within(
+    sock_path: impl AsRef<Path>,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Result<Response, ClientError> {
     let stream = connect(sock_path)?;
     stream
         .set_read_timeout(Some(timeout))
         .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|error| ClientError::Io(error.to_string()))?;
-    call_on(stream, "status", json!({}))
+    call_on(stream, method, params)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-29.3"
+  version: "2026-12-30.1"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -254,6 +254,14 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
      or session turn the daemon holds no reservation for. Call `collect` yourself
      (`turn: <n>` for a session turn). That is your call, not the human's.
    - `awaiting_delivery`, `none` — nothing to do yet, or nothing to settle.
+
+   **Do not poll for minutes.** If your harness can run a shell command in the background and tell
+   you when it exits, run `maxplayer job watch <job_id>...` there and end your turn. It prints one
+   line per job when that job ends (`--json` for one object per line) and exits when all have ended:
+   `0` every job settled, `3` at least one did not, `2` a job could not be read (its state is
+   unknown, not failed), `4` your `--timeout-secs` ran out. It only reads: the daemon settles and
+   pays with or without it. If `maxplayer job --help` is refused, your version does not have the
+   command yet; use `get_job`.
 3. **`collect`** — optional: a manual trigger of the daemon's own settle (accept, verify, pay; an
    inline answer is written under `$MAXPLAYER_HOME/results/<job_id>`, a git delivery stays in the
    store and `out` is refused for it). Call it only when `settlement.state` is
