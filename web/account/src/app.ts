@@ -2,6 +2,7 @@
  * The account page (spec §2–§5.5, PR 2a): key, saving it, signup, invite links and the Open panel.
  * Everything is injected through Env so tests can run the real flow against fakes.
  */
+import { encode } from "uqr";
 import type { WindowNostr } from "nostr-tools/nip07";
 import { ApiError, Registration, errorText, type FetchLike, type RelayMember } from "./api.ts";
 import { ACCOUNT_PATH, CHAT_PATH, RETURN_KEY, SUPPORT_EMAIL } from "./config.ts";
@@ -46,7 +47,7 @@ export const SAVED_THIS_SESSION = "maxplayer-account.saved-this-session";
 export const BACKUP_DISMISSED = "maxplayer-account.backup-dismissed";
 export { relaySelf };
 export const KEY_STAYS = "Your key stays in this browser. It is never sent to Maxplayer or anyone else; only signatures made with it are.";
-export const NSEC_WARNING = "Anyone who has this text can post as you. Never paste it into a chat or send it to anyone.";
+export const NSEC_WARNING = "Anyone who has this secret key can post as you. Never share the text or QR code in a chat or send it to anyone.";
 
 interface SignupDraft { label: string; email: string; versions: LegalVersions }
 
@@ -386,7 +387,7 @@ export class App {
           this.env.download(keyFileName(pk), keyFileText(sk));
           onSaved();
         })),
-      this.el("div", { class: "opt" }, this.el("h2", {}, "Copy your secret key"), this.showNsec(sk, onSaved)),
+      this.el("div", { class: "opt" }, this.el("h2", {}, "Copy or scan your secret key"), this.showNsec(sk, onSaved)),
       this.button("Done", back));
   }
 
@@ -450,19 +451,38 @@ export class App {
   /** Reveal-on-click. Leaving the screen removes it with everything else (show() clears the root). */
   private showNsec(sk: Uint8Array, onShown: () => void = () => this.env.session.setItem(SAVED_THIS_SESSION, "1")): HTMLElement {
     const box = this.el("div", { class: "nsec" });
-    const reveal = this.button("Show nsec", () => {
-      reveal.remove();
-      const field = this.el("input", { type: "text", id: "nsec-field", readonly: true, value: nsecOf(sk), spellcheck: "false", "aria-label": "Your nsec" });
-      box.append(
+    const reveal = (content: HTMLElement) => {
+      box.replaceChildren(
         this.p(NSEC_WARNING, "warn"),
-        this.copyBox(field, () => field.value, onShown),
-        this.button("Hide", () => {
-          clear(box);
-          box.append(reveal);
-        }, "btn ghost"));
+        content,
+        this.button("Hide", () => box.replaceChildren(actions), "btn ghost"));
       onShown();
-    });
-    box.append(reveal);
+    };
+    const actions = this.el("div", { class: "row" },
+      this.button("Show nsec", () => {
+        const field = this.el("input", { type: "text", id: "nsec-field", readonly: true, value: nsecOf(sk), spellcheck: "false", "aria-label": "Your nsec" });
+        reveal(this.copyBox(field, () => field.value, onShown));
+      }),
+      this.button("Show as QR code", () => {
+        const canvas = this.el("canvas", { role: "img", "aria-label": "Your nsec as a QR code" });
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          box.replaceChildren(actions, this.p("Cannot display the QR code. Use Show nsec instead.", "warn"));
+          return;
+        }
+        // Four clear modules on each side and whole pixels per module for phone cameras.
+        const { size, data } = encode(nsecOf(sk), { ecc: "M", border: 4 });
+        const scale = 6;
+        canvas.width = canvas.height = size * scale;
+        ctx.fillStyle = "white";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "black";
+        data.forEach((row, y) => row.forEach((dark, x) => {
+          if (dark) ctx.fillRect(x * scale, y * scale, scale, scale);
+        }));
+        reveal(canvas);
+      }));
+    box.append(actions);
     return box;
   }
 

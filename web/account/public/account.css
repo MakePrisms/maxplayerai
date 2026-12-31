@@ -83,6 +83,7 @@ strong { color: #fff; font-weight: 600; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .row > input { flex: 1; min-width: 0; }
 .opt { margin-top: 4px; padding-top: 18px; border-top: 1px solid var(--edge); display: flex; flex-direction: column; gap: 10px; }
+.nsec canvas { align-self: center; max-width: 100%; height: auto; image-rendering: pixelated; }
 .nsec, .preview { display: flex; flex-direction: column; gap: 10px; }
 .preview[hidden] { display: none; }
 label { font-size: 14px; font-weight: 500; color: var(--ink2); }
