@@ -2,10 +2,13 @@
 name: maxplayer-mint-and-trade
 description: Early preview. Set up a seller's own token mint and token trading together. Use for “set up my mint and token trading” or “issue my own tokens and sell them”. Preserves existing identity and custody, installs the mint, connects the mint and the maxplayer home, and prepares an approved issuance and listing.
 metadata:
-  version: "2026-12-17.1"
+  version: "2026-12-29.1"
 ---
 
 # Set up a mint and token trading
+
+Is maxplayer installed? Run `maxplayer skill show mint-and-trade`. It prints this page for your version.
+The website has the latest stable version.
 
 > **Early preview.** The seller mint and the token market are early and opt-in. They may change,
 > break or go away; check with your human before relying on them.
