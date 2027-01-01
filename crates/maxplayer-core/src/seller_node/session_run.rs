@@ -245,6 +245,7 @@ fn turn_failure(
             message_truncated,
             outcome_authentic,
             from_scratch,
+            out_of_time,
             ..
         } => {
             let cut_reply = message_truncated
@@ -256,6 +257,11 @@ fn turn_failure(
                     .is_some_and(|m| session::session_delivery_content(false, status, m).is_some());
             if cut_reply {
                 reply_too_long()
+            } else if out_of_time {
+                TurnFailure {
+                    feedback: OUT_OF_TIME_FEEDBACK,
+                    ..(ReasonCode::NoSentinel, detail).into()
+                }
             } else {
                 (ReasonCode::NoSentinel, detail).into()
             }
@@ -2620,6 +2626,7 @@ mod tests {
             message_truncated,
             outcome_authentic,
             from_scratch,
+            out_of_time: false,
         }
     }
 
@@ -2661,6 +2668,38 @@ mod tests {
         assert_eq!(
             turn_failure(turn_no_sentinel(None, true, true, true), TurnStatus::Done, true).code,
             ReasonCode::NoSentinel
+        );
+    }
+
+    /// A follow-up the wrap-up cancel ended with nothing to deliver keeps `no_sentinel`
+    /// (session-jobs §4) and tells the buyer that time ran out.
+    #[test]
+    fn an_empty_out_of_time_turn_tells_the_buyer_about_the_time() {
+        let mut late = turn_no_sentinel(None, false, true, true);
+        let ContainerDeliveryFailure::NoSentinel { out_of_time, .. } = &mut late else {
+            unreachable!()
+        };
+        *out_of_time = true;
+        // A cut partial reply is over the limit first, whatever ended the turn.
+        let mut long = turn_no_sentinel(Some(cut("x".repeat(6000))), true, true, true);
+        if let ContainerDeliveryFailure::NoSentinel { out_of_time, .. } = &mut long {
+            *out_of_time = true;
+        }
+        assert_eq!(
+            turn_failure(long, TurnStatus::OutOfTime, true),
+            reply_too_long()
+        );
+        let failure = turn_failure(late, TurnStatus::OutOfTime, true);
+        assert_eq!(failure.code, ReasonCode::NoSentinel);
+        assert_eq!(failure.feedback, OUT_OF_TIME_FEEDBACK);
+        assert_eq!(
+            turn_failure(
+                turn_no_sentinel(None, false, true, true),
+                TurnStatus::Done,
+                true
+            )
+            .feedback,
+            NO_SENTINEL_FEEDBACK
         );
     }
 

@@ -236,6 +236,8 @@ Public events are not run through `validate_private`, so a public-only deploymen
   sends `session/cancel` (`core/driver/acp_driver.rs:443 @e0262420`), waits for the turn to end, then
   snapshots and delivers with `["turn_status","out_of_time"]`. A cancelled turn with no file change and an
   empty last message is refused `no_sentinel` exactly as today — nothing was observed, nothing is charged.
+  Its feedback text says that time ran out, and it does not strike the harness: the clock ended the
+  turn, as it does for a run stopped by the deadline itself.
   *Found while implementing:* the existing `Driver::cancel` sends `session/cancel` as a request and
   needs `&mut self`, but `session/prompt` holds the driver until the turn answers. ACP defines
   `session/cancel` as a notification, so the wrap-up sends it as one from a timer through a handle
