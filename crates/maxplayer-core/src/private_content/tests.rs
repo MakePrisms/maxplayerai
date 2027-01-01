@@ -1580,7 +1580,11 @@ fn admission_refusals_are_only_the_bounded_inbox_errors() {
     ] {
         assert!(store::is_admission_refusal(&Error(refusal)), "{refusal}");
     }
-    for fault in ["content database failure", "not a content recipient", "content outbox full"] {
+    for fault in [
+        "content database failure: disk full",
+        "not a content recipient",
+        "content outbox full",
+    ] {
         assert!(!store::is_admission_refusal(&Error(fault)), "{fault}");
     }
 }
@@ -1603,6 +1607,20 @@ fn unbound_inbox_conflicts_and_sender_quota_do_not_abort_other_authors() {
     let other = PreparedContent::new(b).unwrap();
     assert!(db.stage_untrusted(&other, &recipient, 100).unwrap());
     assert_eq!(db.staged(&p.body().author, &p.body().job_id, &p.body().message_id, 100).unwrap().unwrap().envelope(), p.envelope());
+}
+
+/// The message an agent sees (and reports) names what went wrong with the database.
+#[cfg(feature = "wallet")]
+#[test]
+fn a_database_failure_names_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("content.sqlite");
+    std::fs::write(&path, [7u8; 4096]).unwrap();
+    let error = store::ContentStore::open(&path).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "content database failure: the file is corrupt"
+    );
 }
 
 /// User reports, 2026-12-22: `get_job` failed with "job lifecycle relay: content database failure".

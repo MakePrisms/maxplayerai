@@ -81,13 +81,21 @@ The body is JSON. `deny_unknown_fields` applies on the server, and the body is a
   is ≤ 64 KiB before sending, because nginx answers larger bodies with its own HTML 413.
 - `job` is filled only with `--job`. `content` (the job prompt and delivery text) stays `null`
   unless the user passes `--include-job-content` and approves the preview.
-- `errors` holds the one chosen error, or the last 5 from the ring when none is named (§9).
+- `errors` holds up to 5 ring entries (§9): the named one first, then those of the reported job,
+  then the newest. The agent often names none, or an older one, so the job's own errors go along
+  without anyone picking them.
 - `redactions` counts what §4 replaced, so triage can tell that something was removed.
-- **No log tail from `maxplayer report`.** The CLI writes no log file. The buyer daemon logs to
-  stderr, which ends up in journald or wherever the user redirected it, so in most homes there is
-  nothing to read. The error ring (§9) covers the same need with structured entries. The server
-  accepts an optional `log_tail` (at most 200 strings), but only the seller daemon's automatic
-  reports send one, from console lines they keep in memory: see §12.3.
+- `log_tail` (optional, at most 200 strings): lines of the buyer daemon's log. A daemon that an
+  agent starts has no stderr, so the buyer daemon also keeps its console lines, its start and stop
+  lines (with the reason it stopped) and any panic in `<home>/buyer-daemon.log` (owner-only, moved
+  to `buyer-daemon.log.1` at 1 MiB, so at most two files). The report carries at most 100 lines and
+  16 KiB, each line cut to 500 characters: lines that name the job, lines around the time of each
+  attached error, other lines that read as a failure, then the newest. A message that repeats is
+  taken 3 times at most by the last two. The lines go through §4 and are part of the preview, like
+  everything else. A home without that file sends no `log_tail`. The seller daemon's automatic
+  reports pick theirs from memory: see §12.3.
+- A service that does not know `log_tail` answers `invalid_body`; the client then sends the same
+  payload once more without it.
 
 ## 4. Redaction (client side, before the preview)
 
@@ -95,7 +103,8 @@ Values are replaced with `[redacted:<kind>]`:
 
 - **Never collected:** key files, wallet DBs and seed material, secret fields in `config.toml`,
   and all environment variables. The CLI builds the payload from structured data it already has
-  (version, doctor results, job store rows, the error ring). It never dumps files.
+  (version, doctor results, job store rows, the error ring, the buyer daemon's console lines).
+  It never dumps any other file.
 - **Pattern scrub** over every string: `nsec1…`, `ncryptsec1…`, Cashu tokens (`cashuA…`,
   `cashuB…`), BOLT11/BOLT12 strings, `Authorization:`/`Bearer …` values, known token prefixes
   (`sk-`, `sk-ant-`, `ghp_`, `gho_`, `github_pat_`, `re_`, `whsec_`, `xox…`), URL userinfo and
@@ -114,6 +123,7 @@ Values are replaced with `[redacted:<kind>]`:
   and tool text say that `confirm: true` without the user's yes is not allowed.
 - `reports.auto = "ask" | "always" | "never"` in `config.toml`, default `ask`. With `always`, an
   error-ring report (§9) with no free text and no job content goes out without a prompt.
+  Such a report has no `log_tail`: that setting agreed to error entries, not to log lines.
   Anything with a summary written by the agent, or with `--include-job-content`, still asks.
   `never` turns off offers, and the command refuses.
 
@@ -184,8 +194,9 @@ Most users won't think to file a report, so the agent offers one. The user still
 send.
 
 - **Error ring:** the CLI and MCP server append unexpected errors to `<home>/errors.jsonl`,
-  keeping the last 50. Each entry has an `err_…` id, the time, the command, a stable code and the
-  redacted message. User errors (insufficient balance, bad arguments, unlinked key) are not
+  keeping the last 50. Each entry has an `err_…` id, the time, the command, a stable code, the
+  redacted message and, when the call named one, the job id (it picks a job's errors, §3, and is
+  not sent as a field). User errors (insufficient balance, bad arguments, unlinked key) are not
   recorded.
 - **Hint on error:** an MCP error result that came from the ring gets one more line, next to
   `tool_error_guide_line()`: "If this looks like a maxplayer bug, you can offer the user to
@@ -254,7 +265,6 @@ Those live in the relay and mint logs on the EC2 box. A later step could add a s
 - reports from unlinked keys;
 - public issue creation from report text;
 - replies;
-- `log_tail` from `maxplayer report` (the seller daemon's automatic reports send one, §12.3);
 - the gateway hook (§7);
 - relay- and mint-log alerts (§10).
 

@@ -69,9 +69,18 @@ pub struct ErrorEntry {
     /// What redaction replaced in `message` (non-zero kinds only), so a report counts it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub redactions: BTreeMap<String, u64>,
+    /// The job the failed call named. Kept on this machine (a report's `errors[]` has no such
+    /// field): it picks the errors that belong to a reported job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
 }
 
 impl ErrorEntry {
+    /// Whether this error came from a call about `job_id`, or its message names that job.
+    pub fn is_about(&self, job_id: &str) -> bool {
+        self.job_id.as_deref() == Some(job_id) || self.message.contains(job_id)
+    }
+
     pub fn fingerprint(&self) -> String {
         fingerprint(&self.code, &self.command, &self.version)
     }
@@ -199,6 +208,10 @@ fn new_error_id(now: u64) -> String {
     format!("err_{}", &fingerprint(&seed, "", "")[..16])
 }
 
+fn is_hex64(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Every entry, oldest first. A line that does not parse is skipped (a ring is best effort).
 pub fn load(root: &Path) -> Vec<ErrorEntry> {
     std::fs::read_to_string(root.join(RING_FILE))
@@ -248,7 +261,7 @@ pub fn record(
     redactor: &Redactor,
     now: u64,
 ) -> std::io::Result<ErrorEntry> {
-    record_with(root, command, None, message, redactor, now)
+    record_with(root, command, None, message, None, redactor, now)
 }
 
 /// [`record`] with a stable `code` given by the caller instead of one derived from the message: the
@@ -261,7 +274,7 @@ pub fn record_coded(
     redactor: &Redactor,
     now: u64,
 ) -> std::io::Result<ErrorEntry> {
-    record_with(root, command, Some(code), message, redactor, now)
+    record_with(root, command, Some(code), message, None, redactor, now)
 }
 
 fn record_with(
@@ -269,6 +282,7 @@ fn record_with(
     command: &str,
     code: Option<&str>,
     message: &str,
+    job_id: Option<&str>,
     redactor: &Redactor,
     now: u64,
 ) -> std::io::Result<ErrorEntry> {
@@ -291,6 +305,7 @@ fn record_with(
         message,
         version: maxplayer_core::version().to_owned(),
         redactions: counts.nonzero(),
+        job_id: job_id.filter(|id| is_hex64(id)).map(str::to_owned),
     };
     let mut entries = load(root);
     entries.push(entry.clone());
@@ -385,7 +400,8 @@ pub fn hint_line(surface: Surface, id: &str) -> String {
     }
 }
 
-/// Record an unexpected error from `command` in the home at `root` and return the hint line to
+/// Record an unexpected error from `command` (about `job_id`, when the call named one) in the home at
+/// `root` and return the hint line to
 /// show, if any. Best effort: a user error, an unwritable ring or a suppressed hint returns `None`
 /// and never changes how the original error is reported.
 pub fn on_error(
@@ -394,8 +410,9 @@ pub fn on_error(
     surface: Surface,
     command: &str,
     message: &str,
+    job_id: Option<&str>,
 ) -> Option<String> {
-    on_error_at(root, auto, surface, command, message, now_unix())
+    on_error_at(root, auto, surface, command, message, job_id, now_unix())
 }
 
 pub fn on_error_at(
@@ -404,12 +421,14 @@ pub fn on_error_at(
     surface: Surface,
     command: &str,
     message: &str,
+    job_id: Option<&str>,
     now: u64,
 ) -> Option<String> {
     if message.trim().is_empty() || is_user_error(message) {
         return None;
     }
-    let entry = record(root, command, message, &Redactor::for_this_user(), now).ok()?;
+    let redactor = Redactor::for_this_user();
+    let entry = record_with(root, command, None, message, job_id, &redactor, now).ok()?;
     take_hint(root, &entry, auto, now).then(|| hint_line(surface, &entry.id))
 }
 
@@ -445,6 +464,18 @@ pub fn cli_command(args: &[String]) -> Option<String> {
     }
 }
 
+/// The job a failed command was about: the first 64-hex argument, only for the commands whose hex
+/// arguments are job, claim or delivery ids. Never for one that could take a key.
+fn cli_job_id(args: &[String]) -> Option<&str> {
+    matches!(
+        args.get(1)?.as_str(),
+        "accept" | "collect" | "delivery" | "review"
+    )
+    .then(|| args[2..].iter().find(|a| is_hex64(a)))
+    .flatten()
+    .map(String::as_str)
+}
+
 /// The home a CLI command ran against: its `--home <dir>`, else `MAXPLAYER_HOME` or the default.
 fn cli_home(args: &[String]) -> Option<std::path::PathBuf> {
     match args.iter().position(|a| a == "--home") {
@@ -475,6 +506,7 @@ pub fn after_cli_failure(args: &[String], last_line: &str, err: &mut dyn Write) 
         Surface::Cli,
         &command,
         last_line,
+        cli_job_id(args),
     ) {
         let _ = writeln!(err, "{hint}");
     }
@@ -657,6 +689,7 @@ mod tests {
                     Surface::Mcp,
                     "post_job",
                     message,
+                    None,
                     10
                 ),
                 None,
@@ -678,6 +711,7 @@ mod tests {
             Surface::Mcp,
             "award_claim",
             "relay closed the socket",
+            None,
             t0,
         );
         let hint = first.expect("first error is offered");
@@ -696,6 +730,7 @@ mod tests {
                 Surface::Mcp,
                 "award_claim",
                 "relay closed the socket",
+                None,
                 t0 + 60
             ),
             None
@@ -709,6 +744,7 @@ mod tests {
                 Surface::Cli,
                 "collect",
                 "verify crashed",
+                None,
                 t0 + 120
             )
             .is_some()
@@ -721,6 +757,7 @@ mod tests {
                 Surface::Mcp,
                 "get_job",
                 "store locked",
+                None,
                 t0 + 180
             ),
             None
@@ -733,6 +770,7 @@ mod tests {
                 Surface::Mcp,
                 "award_claim",
                 "relay closed the socket",
+                None,
                 t0 + DAY_SECS + 1
             ),
             None
@@ -744,6 +782,7 @@ mod tests {
                 Surface::Mcp,
                 "get_job",
                 "store locked",
+                None,
                 t0 + DAY_SECS + 2
             )
             .is_some()
@@ -758,6 +797,7 @@ mod tests {
                 Surface::Mcp,
                 "award_claim",
                 "relay closed the socket",
+                None,
                 t0 + OFFER_QUIET_SECS + DAY_SECS * 2
             ),
             None,
@@ -770,6 +810,7 @@ mod tests {
                 Surface::Mcp,
                 "collect",
                 "verify crashed",
+                None,
                 t0 + OFFER_QUIET_SECS + DAY_SECS * 2
             )
             .is_some()
@@ -783,6 +824,7 @@ mod tests {
                 Surface::Mcp,
                 "get_job",
                 "boom",
+                None,
                 t0
             ),
             None
@@ -879,5 +921,51 @@ mod tests {
             String::from_utf8(sink).unwrap(),
             "warning: first\nerror: the real one\n\n"
         );
+    }
+
+    /// The job a call was about is kept in the ring only when it is a job id, and a line written by
+    /// an older version still loads.
+    #[test]
+    fn an_error_remembers_its_job() {
+        let root = temp_root("job");
+        let job = "ab".repeat(32);
+        for job_id in [Some(job.as_str()), Some("prep_1"), None] {
+            on_error_at(
+                &root,
+                ReportsAuto::Never,
+                Surface::Mcp,
+                "get_job",
+                "store locked",
+                job_id,
+                5,
+            );
+        }
+        let message = format!("award for {job} vanished");
+        record(&root, "serve", &message, &Redactor::default(), 6).unwrap();
+        let entries = load(&root);
+        let about: Vec<bool> = entries.iter().map(|e| e.is_about(&job)).collect();
+        assert_eq!(about, [true, false, false, true]);
+        assert!(entries[0].to_payload().get("job_id").is_none());
+        let old = r#"{"id":"err_0","at":1,"command":"c","code":"x","message":"m","version":"0"}"#;
+        std::fs::write(root.join(RING_FILE), old).unwrap();
+        assert_eq!(load(&root)[0].job_id, None);
+    }
+
+    /// Only commands whose hex arguments are job ids: a hex argument elsewhere may be a key.
+    #[test]
+    fn a_cli_job_id_comes_only_from_job_commands() {
+        let job = "cd".repeat(32);
+        let of = |words: &[&str]| {
+            let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            cli_job_id(&args).map(str::to_owned)
+        };
+        assert_eq!(of(&["maxplayer", "collect", &job]), Some(job.clone()));
+        assert_eq!(
+            of(&["maxplayer", "delivery", "read", "--job", &job]),
+            Some(job.clone())
+        );
+        assert_eq!(of(&["maxplayer", "collect"]), None);
+        assert_eq!(of(&["maxplayer", "account", "import", &job]), None);
+        assert_eq!(of(&["maxplayer"]), None);
     }
 }
