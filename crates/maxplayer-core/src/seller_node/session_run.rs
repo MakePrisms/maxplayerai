@@ -260,7 +260,9 @@ fn turn_failure(
                 (ReasonCode::NoSentinel, detail).into()
             }
         }
-        F::Delivery(detail) => (ReasonCode::DeliveryFailed, detail).into(),
+        F::Delivery(detail) | F::AnswerTooLargeToReview(detail) => {
+            (ReasonCode::DeliveryFailed, detail).into()
+        }
         F::Setup(detail) | F::Snapshot(detail) | F::Timeout(detail) => {
             (ReasonCode::ExecutionFailed, detail).into()
         }

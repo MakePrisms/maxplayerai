@@ -21,10 +21,6 @@ pub(super) fn hook_declined_feedback(reason: &str) -> String {
     }
 }
 
-/// The hook answered, but its answer and this offer's task together exceed one delivery review.
-const HOOK_ANSWER_TOO_LARGE_TO_REVIEW_FEEDBACK: &str = "seller's agent answered, but the answer and \
-     this task together are too large for the delivery review; nothing was delivered";
-
 impl SellerNodeRunner {
     /// Run a job on a hook entry and deliver or fail it. Called by `execute_job` after the review
     /// gate, the delivery-budget probe, the creq read, `assign_agent` and `mark_executing`.
@@ -358,7 +354,7 @@ impl SellerNodeRunner {
                         job_id,
                         &offer.buyer_pubkey,
                         &workdir,
-                        HOOK_ANSWER_TOO_LARGE_TO_REVIEW_FEEDBACK,
+                        ANSWER_TOO_LARGE_TO_REVIEW_FEEDBACK,
                     )
                     .await;
                     return;

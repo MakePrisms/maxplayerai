@@ -198,10 +198,11 @@ const DELIVERY_FAILURE_FEEDBACK: &str =
     "seller executed the job but delivery failed before it reached you";
 
 /// The operator line when the largest inline answer would not fit one delivery review with this
-/// offer's task, worded by the agent that runs the job. An ACP agent loses the inline route and
-/// must deliver through Git. A hook has no Git route: it answers inline as usual, and only its real
-/// answer's size is checked before delivery, so its line says nothing about Git (rc1: a hook seat
-/// read the Git wording as a delivery or trust problem).
+/// offer's task, worded by the agent that runs the job. An ACP agent is asked for files through Git;
+/// if it still marks an inline answer, that answer's size is checked before delivery. A hook has no
+/// Git route: it answers inline as usual, and only its real answer's size is checked before delivery,
+/// so its line says nothing about Git (rc1: a hook seat read the Git wording as a delivery or trust
+/// problem).
 fn inline_short_line(job_id: &str, hook: bool) -> String {
     if hook {
         format!(
@@ -211,9 +212,9 @@ fn inline_short_line(job_id: &str, hook: bool) -> String {
         )
     } else {
         format!(
-            "seller job_id={job_id}: reserving delivery review space; agent must deliver files \
-             through Git (the largest inline answer would not fit one delivery review together \
-             with this offer's task)"
+            "seller job_id={job_id}: reserving delivery review space; the agent is asked to \
+             deliver files through Git (the largest inline answer would not fit one delivery review \
+             together with this offer's task); an inline answer is size-checked before delivery"
         )
     }
 }
@@ -230,6 +231,11 @@ const NO_SENTINEL_FEEDBACK: &str =
 pub(super) const INLINE_ANSWER_TOO_LONG_FEEDBACK: &str = "seller executed the job but its answer was \
     longer than the 4076-byte inline limit, so it was not delivered (a cut answer is never sent); \
     ask for a shorter answer, or for the answer written to a file in a job that accepts git delivery";
+
+/// The agent answered inline, but its answer and this offer's task together exceed one delivery
+/// review. Shared by the hook, host and container paths.
+pub(super) const ANSWER_TOO_LARGE_TO_REVIEW_FEEDBACK: &str = "seller's agent answered, but the \
+    answer and this task together are too large for the delivery review; nothing was delivered";
 
 // TODO(multi-slot): this default is a placeholder pending real award-latency measurement — how long
 // a live buyer actually takes between our claim and its award. It is deliberately far below
@@ -3517,7 +3523,9 @@ pub fn job_prompt(
         memory_section,
         // §6.1 — the agent is told how to mark an answer only when this buyer said it can read
         // one. The offer row is the authenticated source, and it is what the delivery arm gates
-        // on, so the prompt and the gate can never disagree about whether inline is available.
+        // on. The one deliberate difference: when the largest inline answer would not fit the
+        // delivery review, `execute_job` passes a row without `inline` so the agent is steered to
+        // files, while the gate still size-checks and delivers an answer the agent marked anyway.
         offer
             .accepts_delivery
             .iter()
@@ -3525,6 +3533,30 @@ pub fn job_prompt(
         // Measured at boot in the job environment, never assumed from the sandbox mode.
         nix_available,
     )
+}
+
+/// True when the buyer can read an inline answer (§6.1).
+fn offer_reads_inline(offer: &super::store::Offer) -> bool {
+    offer
+        .accepts_delivery
+        .iter()
+        .any(|mode| mode == gateway::DELIVERY_MODE_INLINE)
+}
+
+/// The offer row [`job_prompt`] reads: the buyer's own, minus `inline` when the largest inline
+/// answer would not fit the delivery review, so the agent is asked for files instead.
+fn prompt_offer(
+    offer: &super::store::Offer,
+    inline_ceiling_short: bool,
+) -> std::borrow::Cow<'_, super::store::Offer> {
+    if !inline_ceiling_short {
+        return std::borrow::Cow::Borrowed(offer);
+    }
+    let mut steered = offer.clone();
+    steered
+        .accepts_delivery
+        .retain(|mode| mode != gateway::DELIVERY_MODE_INLINE);
+    std::borrow::Cow::Owned(steered)
 }
 
 /// The rendered read-on-start memory section for a seller at `home_root`, or `None` when there is
@@ -4192,6 +4224,9 @@ enum ContainerDeliveryFailure {
     Snapshot(String),
     /// Token refused or absent, push failed, oid unreadable, tamper evidence. `delivery_failed`.
     Delivery(String),
+    /// The agent marked an inline answer, but that answer and the offer's task do not fit one
+    /// delivery review. `delivery_failed`, no harness fault.
+    AnswerTooLargeToReview(String),
     /// The container outlived its bound and was killed. `execution_failed`, deadline fault.
     Timeout(String),
 }
@@ -12428,7 +12463,7 @@ impl SellerNodeRunner {
         };
         if let Some(private) = &private_execution { seller.git_remote = private.remote.clone(); }
         // `offer` was read tolerantly above (for the deadline); its true absence fails the job here.
-        let Some(mut offer) = offer else {
+        let Some(offer) = offer else {
             opline!("seller node execute fail job_id={job_id}: offer facts missing");
             self.fail_job(job_id).await;
             return;
@@ -12439,16 +12474,15 @@ impl SellerNodeRunner {
             .accepts_delivery
             .iter()
             .any(|m| m == gateway::DELIVERY_MODE_INLINE);
-        // A hook has no Git route, so it keeps the offer as the buyer declared it; when only the
-        // worst-case inline reservation failed, its real answer is size-checked before delivery
-        // (dot-bot, rc3 swarm round 2: the fallback to Git failed a hook that never ran).
-        let hook_offer = offer.clone();
+        // `offer` stays as the buyer declared it. When only the worst-case inline reservation
+        // failed, the real answer is size-checked before delivery: a hook has no Git route (dot-bot,
+        // rc3 swarm round 2: the fallback to Git failed a hook that never ran), and an ACP agent
+        // that was steered to files can still mark a short answer that fits.
         let mut inline_ceiling_short = false;
         match crate::review::private::seller_delivery_budget(
             self.node.home(), self.node.signer(), job_id, inline_requested,
         ).await {
             Ok(false) if inline_requested => {
-                offer.accepts_delivery.retain(|m| m != gateway::DELIVERY_MODE_INLINE);
                 // Logged once the agent is selected: the wording depends on its kind.
                 inline_ceiling_short = true;
             }
@@ -12500,7 +12534,7 @@ impl SellerNodeRunner {
         // that cannot be read is not an absent one: defer rather than run the hook again.
         match self.node.store().hook_outcome(job_id) {
             Ok(Some(row)) => {
-                self.redeliver_staged_hook_outcome(job_id, &hook_offer, &stored_creq, row, inline_ceiling_short).await;
+                self.redeliver_staged_hook_outcome(job_id, &offer, &stored_creq, row, inline_ceiling_short).await;
                 return;
             }
             Ok(None) => {}
@@ -12571,7 +12605,7 @@ impl SellerNodeRunner {
         if agent_kind.is_hook() {
             self.execute_hook_job(
                 job_id,
-                &hook_offer,
+                &offer,
                 inline_ceiling_short,
                 &stored_creq,
                 harness,
@@ -12583,6 +12617,9 @@ impl SellerNodeRunner {
             return;
         }
 
+        // The row the PROMPT is built from: without `inline` when the largest inline answer would
+        // not fit, so the agent is asked for files. Delivery decides from `offer` itself.
+        let prompt_offer = prompt_offer(&offer, inline_ceiling_short);
         let seller_pubkey = self.seller_pubkey.to_hex();
         let identity = DeliveryAgentIdentity::for_seller(&seller_pubkey);
         let workdir = job_workdir(self.node.home(), job_id);
@@ -12607,7 +12644,7 @@ impl SellerNodeRunner {
                 &self.node.home().config.seller_memory,
             );
             let prompt = job_prompt(
-                &offer,
+                &prompt_offer,
                 &seller.git_remote,
                 deadline,
                 memory_section.as_deref(),
@@ -12624,6 +12661,7 @@ impl SellerNodeRunner {
                     &prompt,
                     deadline,
                     author_date,
+                    inline_ceiling_short,
                 )
                 .await
             {
@@ -12776,7 +12814,7 @@ impl SellerNodeRunner {
                 &self.node.home().config.seller_memory,
             );
             let prompt = job_prompt(
-                &offer,
+                &prompt_offer,
                 &seller.git_remote,
                 deadline,
                 memory_section.as_deref(),
@@ -12955,6 +12993,15 @@ impl SellerNodeRunner {
                             .as_deref()
                             .and_then(crate::engine::marked_inline_answer)
                     {
+                        if inline_ceiling_short
+                            && let Err(failure) = self.check_answer_reviewable(job_id, answer).await
+                        {
+                            self.fail_container_delivery(
+                                job_id, &offer.buyer_pubkey, harness, true, failure,
+                            )
+                            .await;
+                            return;
+                        }
                         let exec_metadata = seller_exec_metadata(
                             &agent_command,
                             agent_label.as_deref(),
@@ -13333,6 +13380,7 @@ impl SellerNodeRunner {
         prompt: &str,
         deadline: u64,
         author_date: i64,
+        inline_ceiling_short: bool,
     ) -> Result<ContainerDelivery, ContainerDeliveryFailure> {
         use crate::delivery_orchestrator as orch;
         use crate::home::ContainerDeliveryToken;
@@ -13623,6 +13671,13 @@ impl SellerNodeRunner {
                 )
             }
             Err(failure) => Err(failure),
+        };
+        // Before the park decision, so a container is never kept for an answer nobody can review.
+        let result = match result {
+            Err(failure) if inline_ceiling_short && offer_reads_inline(offer) => {
+                self.refuse_unreviewable_answer(job_id, failure).await
+            }
+            other => other,
         };
         // Park only a turn that delivers: a git commit, or an authentic marked message the inline
         // arm may deliver. Anything else is removed exactly as a one-shot job is.
@@ -14117,6 +14172,61 @@ impl SellerNodeRunner {
         true
     }
 
+    /// Measure the answer that will be delivered against this job's delivery review. Called only when
+    /// the worst-case reservation failed before the agent ran; a hook and a session turn n ≥ 2 are
+    /// measured the same way at their own delivery. The error is ready for
+    /// [`Self::fail_container_delivery`] and never strikes the harness.
+    async fn check_answer_reviewable(
+        &self,
+        job_id: &str,
+        answer: &str,
+    ) -> Result<(), ContainerDeliveryFailure> {
+        // Over the protocol limit: `deliver_inline_with` refuses it with the reason that names the
+        // limit, which is the one the buyer can act on.
+        if answer.len() > INLINE_ANSWER_MAX_BYTES {
+            return Ok(());
+        }
+        match crate::review::private::seller_inline_answer_fits(
+            self.node.home(),
+            self.node.signer(),
+            job_id,
+            answer,
+            crate::review::private::ResultTags::NONE,
+        )
+        .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ContainerDeliveryFailure::AnswerTooLargeToReview(format!(
+                "the answer ({} bytes) and this offer's task are too large for one delivery review",
+                answer.len()
+            ))),
+            Err(error) => Err(ContainerDeliveryFailure::Delivery(format!(
+                "delivery review size check: {error}"
+            ))),
+        }
+    }
+
+    /// Replace a container outcome the inline arm would deliver with the size-check failure, when
+    /// its answer does not fit the delivery review. Every other failure passes through unchanged.
+    async fn refuse_unreviewable_answer<T>(
+        &self,
+        job_id: &str,
+        failure: ContainerDeliveryFailure,
+    ) -> Result<T, ContainerDeliveryFailure> {
+        if let ContainerDeliveryFailure::NoSentinel {
+            last_agent_message: Some(message),
+            outcome_authentic: true,
+            message_truncated: false,
+            from_scratch: true,
+            ..
+        } = &failure
+            && let Some(answer) = crate::engine::marked_inline_answer(message)
+        {
+            self.check_answer_reviewable(job_id, answer).await?;
+        }
+        Err(failure)
+    }
+
     /// Fail a container-delivered job with the SAME feedback reason codes and harness attribution the
     /// host path emits for the equivalent failure, so a buyer cannot tell the two paths apart.
     /// `accepts_inline`: the offer accepts an inline delivery (an over-long answer is reported as
@@ -14195,6 +14305,10 @@ impl SellerNodeRunner {
             Fail::Delivery(detail) => {
                 opline!("seller node execute fail job_id={job_id}: container delivery failed ({detail})");
                 (ReasonCode::DeliveryFailed, DELIVERY_FAILURE_FEEDBACK)
+            }
+            Fail::AnswerTooLargeToReview(detail) => {
+                opline!("seller node execute fail job_id={job_id}: {detail}; nothing delivered, the harness is not struck");
+                (ReasonCode::DeliveryFailed, ANSWER_TOO_LARGE_TO_REVIEW_FEEDBACK)
             }
             Fail::Timeout(detail) => {
                 opline!("seller node execute fail job_id={job_id}: container delivery timed out ({detail})");
@@ -16080,7 +16194,8 @@ mod tests {
         );
         let acp = inline_short_line("j1", false);
         assert!(
-            acp.contains("agent must deliver files through Git"),
+            acp.contains("the agent is asked to deliver files through Git")
+                && acp.contains("an inline answer is size-checked before delivery"),
             "{acp}"
         );
         assert!(!acp.to_ascii_lowercase().contains("hook"), "{acp}");
@@ -23053,8 +23168,12 @@ mod tests {
     }
 
     fn hook_pin(runner: &SellerNodeRunner) -> crate::seller_node::store::ClaimPin {
-        let entry = runner.agents.entry(0).expect("hook entry");
-        crate::seller_node::store::ClaimPin { label: "my-hook".into(), kind: "hook".into(), fingerprint: entry.fingerprint() }
+        let entry = runner.agents.entry(0).expect("agent entry");
+        crate::seller_node::store::ClaimPin {
+            label: entry.name.clone().expect("a named entry"),
+            kind: entry.kind.as_str().into(),
+            fingerprint: entry.fingerprint(),
+        }
     }
 
     async fn fetch_results(observer: &Client, job_id: &str) -> Vec<nostr_sdk::Event> {
@@ -25170,6 +25289,37 @@ esac"#
         policy: &crate::private_content::runtime::Policy,
         sessions: bool,
     ) -> (SellerNodeRunner, std::path::PathBuf) {
+        boot_private_seller(label, relay_url, evidence, policy, sessions, "my-hook", |root| {
+            let script = format!(
+                r#"line=$(cat); printf '%s\n' "$line" >> '{root}/events'
+case "$line" in
+  *'"event":"close"'*) exit 0;;
+  *'"event":"ping"'*) exit 0;;
+  *'"history":'*) cat '{root}/turn2.json';;
+  *'"turn":1'*) cat '{root}/turn1.json';;
+  *) cat '{root}/turn2.json';;
+esac"#,
+                root = root.display()
+            );
+            let mut preset =
+                crate::home::AgentPresetConfig::hook(vec!["sh".into(), "-c".into(), script]);
+            preset.model = Some("my-model".into());
+            preset
+        })
+        .await
+    }
+
+    /// Boot a 1-slot seller staged as the fixture's private seat, with one agent `agent` whose
+    /// preset `preset` builds from the seat's root.
+    async fn boot_private_seller(
+        label: &str,
+        relay_url: &str,
+        evidence: &crate::private_content::evidence::PrivateEvidence,
+        policy: &crate::private_content::runtime::Policy,
+        sessions: bool,
+        agent: &str,
+        preset: impl FnOnce(&std::path::Path) -> crate::home::AgentPresetConfig,
+    ) -> (SellerNodeRunner, std::path::PathBuf) {
         let root = temp_dir(label);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("root");
@@ -25180,30 +25330,16 @@ esac"#
         let mut seller = seller_cfg(1, false);
         seller.claim_award_timeout_secs = Some(0);
         seller.offer_backfill_secs = 0;
-        seller.agents = vec!["my-hook".to_owned()];
+        seller.agents = vec![agent.to_owned()];
         home.config.seller = Some(seller);
         // No reviewer on the fixture relay: offer and follow-up review are switched off.
         home.config.review.seller_offer = false;
         home.config.sessions.enabled = Some(sessions);
         stage_private_hook_home(&mut home, evidence, policy);
-        let script = format!(
-            r#"line=$(cat); printf '%s\n' "$line" >> '{root}/events'
-case "$line" in
-  *'"event":"close"'*) exit 0;;
-  *'"event":"ping"'*) exit 0;;
-  *'"history":'*) cat '{root}/turn2.json';;
-  *'"turn":1'*) cat '{root}/turn1.json';;
-  *) cat '{root}/turn2.json';;
-esac"#,
-            root = root.display()
-        );
-        let mut preset =
-            crate::home::AgentPresetConfig::hook(vec!["sh".into(), "-c".into(), script]);
-        preset.model = Some("my-model".into());
-        home.config.agents.insert("my-hook".to_owned(), preset);
+        home.config.agents.insert(agent.to_owned(), preset(&root));
         let runner = SellerNodeRunner::boot(home)
             .await
-            .expect("boot the private hook seller");
+            .expect("boot the private seller");
         (runner, root)
     }
 
@@ -25373,6 +25509,208 @@ esac"#,
             runner.client.disconnect().await;
             let _ = std::fs::remove_dir_all(&root);
         }
+        relay.shutdown();
+    }
+
+    /// An ACP preset whose agent writes no files, records each `session/prompt` it gets in
+    /// `<root>/prompts`, and replies with the one frame in `<root>/reply.json`.
+    fn replying_acp_preset(root: &std::path::Path) -> crate::home::AgentPresetConfig {
+        let script = format!(
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  reply() {{ printf '{{"jsonrpc":"2.0","id":%s,"result":{{%s}}}}\n' "$id" "$1"; }}
+  case "$line" in
+    *'"initialize"'*) reply '"protocolVersion":1,"authMethods":[]' ;;
+    *'"session/new"'*) reply '"sessionId":"s1"' ;;
+    *'"session/prompt"'*)
+      printf '%s\n' "$line" >> '{root}/prompts'
+      cat '{root}/reply.json'
+      reply '"stopReason":"end_turn"' ;;
+  esac
+done"#,
+            root = root.display()
+        );
+        crate::home::AgentPresetConfig::acp(vec!["/bin/sh".into(), "-c".into(), script])
+    }
+
+    #[cfg(feature = "acp")]
+    fn set_acp_reply(root: &std::path::Path, text: &str) {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "s1", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text },
+            }},
+        });
+        std::fs::write(root.join("reply.json"), format!("{frame}\n")).expect("acp reply");
+    }
+
+    /// Turn 1 of an ACP agent on a long private task: the largest inline answer would not fit the
+    /// delivery review, so the agent is asked for files. An agent that leaves no files and marks an
+    /// answer anyway is delivered exactly when THAT answer fits, as a hook is; one body byte more is
+    /// not delivered. Neither strikes the harness.
+    /// RED ON REVERT: drop `inline` from the offer itself (the fitting answer is refused as
+    /// `no_sentinel`), or drop the host arm's size check (the oversized answer is delivered).
+    #[cfg(feature = "acp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_acp_agent_on_a_long_private_task_delivers_only_an_answer_its_review_can_hold() {
+        let relay = crate::test_relay::start_default().await;
+        let relay_url = relay.url().await.to_string();
+        let task_len = long_private_hook_task().await;
+        let (evidence, policy) = private_hook_fixture(task_len);
+        let mut limit = None;
+        for oversized in [false, true] {
+            let (runner, root) = boot_private_seller(
+                &format!("acp-inline-short-{oversized}"),
+                &relay_url,
+                &evidence,
+                &policy,
+                false,
+                "my-acp",
+                replying_acp_preset,
+            )
+            .await;
+            let job_id = seed_private_hook_job(&runner, &evidence, task_len, false);
+            let (home, signer) = (runner.node.home(), runner.node.signer());
+            assert!(
+                !crate::review::private::seller_delivery_budget(home, signer, &job_id, true)
+                    .await
+                    .expect("ceiling"),
+                "premise: the worst-case inline reservation fails on this {task_len}-byte task"
+            );
+            let fits = match limit {
+                Some(limit) => limit,
+                None => *limit.insert(
+                    largest_fitting_answer(
+                        home,
+                        signer,
+                        &job_id,
+                        crate::review::private::ResultTags::NONE,
+                    )
+                    .await,
+                ),
+            };
+            let n = if oversized { fits + 1 } else { fits };
+            let answer = answer_of_body(n);
+            assert!(answer.len() <= INLINE_ANSWER_MAX_BYTES, "premise: under the inline cap");
+            set_acp_reply(&root, &format!("{}\n{answer}", crate::engine::INLINE_ANSWER_MARKER));
+            let advertised = runner.agents.advertised();
+
+            runner.execute_job(&job_id, None, false).await;
+
+            let prompts = std::fs::read_to_string(root.join("prompts")).expect("the agent ran");
+            assert!(
+                !prompts.contains(crate::engine::INLINE_ANSWER_MARKER),
+                "the agent is steered to files, not told how to mark an answer"
+            );
+            let store = runner.node.store();
+            assert_eq!(
+                store.has_delivery(&job_id).expect("has_delivery"),
+                !oversized,
+                "a {n}-byte answer body (limit {fits})"
+            );
+            assert_eq!(
+                store.outbox_row(&format!("result:{job_id}")).expect("outbox").is_some(),
+                !oversized
+            );
+            if oversized {
+                assert_eq!(
+                    store.job_state(&job_id).expect("state"),
+                    Some(crate::seller_node::store::JobState::Failed)
+                );
+            }
+            assert_eq!(runner.agents.advertised(), advertised, "the harness is not struck");
+            runner.client.disconnect().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        relay.shutdown();
+    }
+
+    /// The container path's half of the rule above, on the outcome the container reports: a
+    /// fitting marked answer keeps its `NoSentinel` outcome (which the inline arm delivers), an
+    /// oversized one becomes `AnswerTooLargeToReview`, and an outcome the inline arm would not
+    /// deliver anyway is passed through. RED ON REVERT: return `failure` without measuring it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_container_answer_too_large_to_review_is_refused_before_it_can_park() {
+        use ContainerDeliveryFailure as Fail;
+        let relay = crate::test_relay::start_default().await;
+        let relay_url = relay.url().await.to_string();
+        let task_len = long_private_hook_task().await;
+        let (evidence, policy) = private_hook_fixture(task_len);
+        let (runner, root) = boot_private_seller(
+            "container-inline-short",
+            &relay_url,
+            &evidence,
+            &policy,
+            false,
+            "my-acp",
+            replying_acp_preset,
+        )
+        .await;
+        let job_id = seed_private_hook_job(&runner, &evidence, task_len, false);
+        let fits = largest_fitting_answer(
+            runner.node.home(),
+            runner.node.signer(),
+            &job_id,
+            crate::review::private::ResultTags::NONE,
+        )
+        .await;
+        let outcome = |n: usize, marked: bool, authentic: bool| Fail::NoSentinel {
+            detail: "no execution observed".into(),
+            last_agent_message: Some(if marked {
+                format!("{}\n{}", crate::engine::INLINE_ANSWER_MARKER, answer_of_body(n))
+            } else {
+                answer_of_body(n)
+            }),
+            usage: None,
+            wall_time_ms: 1,
+            message_truncated: false,
+            outcome_authentic: authentic,
+            from_scratch: true,
+        };
+        for (n, marked, authentic, refused) in [
+            (fits, true, true, false),
+            (fits + 1, true, true, true),
+            (fits + 1, false, true, false),
+            (fits + 1, true, false, false),
+        ] {
+            let result: Result<(), Fail> =
+                runner.refuse_unreviewable_answer(&job_id, outcome(n, marked, authentic)).await;
+            let failure = result.expect_err("a container failure stays a failure");
+            assert_eq!(
+                matches!(failure, Fail::AnswerTooLargeToReview(_)),
+                refused,
+                "body {n} (limit {fits}) marked={marked} authentic={authentic}: {failure:?}"
+            );
+            assert_eq!(matches!(failure, Fail::NoSentinel { .. }), !refused);
+        }
+        let advertised = runner.agents.advertised();
+        runner
+            .fail_container_delivery(
+                &job_id,
+                &evidence.offer.pubkey.to_hex(),
+                0,
+                true,
+                Fail::AnswerTooLargeToReview("too large".into()),
+            )
+            .await;
+        assert_eq!(runner.agents.advertised(), advertised, "the harness is not struck");
+        assert_eq!(
+            runner.node.store().job_state(&job_id).expect("state"),
+            Some(crate::seller_node::store::JobState::Failed)
+        );
+        // The order `deliver_via_container` needs: measured first, then the park decision.
+        let source = include_str!("run.rs");
+        let measured = source
+            .find("self.refuse_unreviewable_answer(job_id, failure).await")
+            .expect("the container path measures the answer");
+        let parked = source
+            .find("let park = session_outcome.is_some()")
+            .expect("the park decision");
+        assert!(measured < parked, "an answer nobody can review must not park its container");
+        runner.client.disconnect().await;
+        let _ = std::fs::remove_dir_all(&root);
         relay.shutdown();
     }
 
