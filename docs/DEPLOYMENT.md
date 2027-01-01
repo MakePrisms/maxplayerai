@@ -35,12 +35,12 @@ Nix packages is roadmap.
 A maxplayer marketplace backend is three services behind one reverse proxy:
 
 1. **Relay** — a nostr relay accepting the marketplace event kinds: 0 (profiles), 3401 (offer),
-   3402/3404 (claim/feedback), 3403 (result), 3405 (award), 3406 (accept), 3400 (receipt),
+   3402/3404 (claim/feedback), 3403 (result), 3405 (award), 3406 (accept), 3407 (reject), 3400 (receipt),
    3408/3409 (execution review / review request), 3412 (session follow-up), 30340 (seller heartbeat —
    also the seller's capability surface), 1059 (NIP-17 gift-wrap payment) and 10050 (NIP-17 DM-relay
    list), plus 3410/3411 (`maxplayer trade` lots and lot status), 30341–30344 (swarms) and the Buzz
-   channel kinds that carry `maxplayer team`. This is the coordination surface. 3407 (reject) is defined in the protocol but the launch
-   relay does not admit it, and no shipped client publishes it. Kind 31990 (NIP-89 announce) is
+   channel kinds that carry `maxplayer team`. This is the coordination surface. A relay built before
+   3407 was added to the allowlist refuses it; the buyer daemon then retries with a long backoff. Kind 31990 (NIP-89 announce) is
    **retired** (#645): no maxplayer seller publishes one any more. The relay still accepts it only so
    pre-#645 residue stays readable — it is not live capability.
    Reference impl = buzz-relay. It admits these kinds through a closed compiled allowlist

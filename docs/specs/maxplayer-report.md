@@ -301,7 +301,9 @@ failures never reach it. `reports.auto = "always"` only skips the prompt when so
    - the buyer rejected the delivered result (a 3407 the seat observes in `on_reject`); code
      `buyer_rejected`, with the reject's public reason when it has one.
 
-   Reviews that fail on the buyer's machine are the buyer daemon's to report (§12, "Later"). Until
+   When the buyer's delivery review refuses the delivery's input for good (`unsupported_input` or
+   `input_too_large`), the buyer daemon publishes that 3407, with only a fixed reason code. Other
+   reviews that fail on the buyer's machine are the buyer daemon's to report (§12, "Later"). Until
    then §10 already alerts on every 3407 and every review request left unanswered.
 
 Each trigger is also recorded in the ring (§9) as `command = "serve"` with the reason code as

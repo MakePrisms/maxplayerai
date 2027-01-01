@@ -738,6 +738,14 @@ input or update the reviewer before an **explicit** collect/accept or seller ret
 explicit retries can recover after software changes and still require a signed review.
 Availability errors retain normal explicit retry guidance. No payment gate is bypassed.
 
+For `unsupported_input` and `input_too_large` on a Git delivery, the buyer watcher also publishes
+one `REJECT` (kind 3407) with the reason code `review_unsupported_input` or
+`review_input_too_large`, so the seller learns why the job does not settle. The event carries no
+review text, file name or log. It moves no money, and a later explicit collect can still pass.
+Nothing is published for a verdict refusal, the other input codes, or an availability error. Nothing
+is published for a private job whose seller's claim supports sessions (the default), because a
+`REJECT` would close the session's repository.
+
 Before a seller runs an agent, it checks a conservative delivery-review budget using
 that job's actual offer, task, claim (including mint invoice), and award. It reserves
 all projected result fields and the full allowed answer-envelope size, including

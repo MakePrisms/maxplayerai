@@ -1210,6 +1210,49 @@ fn existing_claim_award_and_result_builders_project_to_closed_private_carriers()
     assert_eq!(selected, (claim, award));
 }
 
+/// A buyer's review refusal keeps its reason on a private job: the projection must not flatten it to
+/// `other`, and the relay's private wire check must admit it.
+#[cfg(feature = "gateway")]
+#[test]
+fn a_private_reject_keeps_the_review_reason_codes() {
+    use crate::checks::RejectReasonCode;
+    use crate::gateway;
+    let (buyer, seller) = (keys(1), keys(2).public_key().to_hex());
+    let offer = builders::prepare_offer(
+        &buyer,
+        &gateway::OfferDraft::new("private task", "text/markdown", 0, 2000000000, &seller)
+            .with_payment_mode(gateway::PaymentMode::None),
+        builders::OfferOptions {
+            visibility: wire::Visibility::Private,
+            category: wire::Output::Text,
+            service: &keys(3).public_key().to_hex(),
+            job_id: &"33".repeat(32),
+            attachments: vec![],
+            contribution: None,
+        },
+        &host(),
+    )
+    .unwrap()
+    .event;
+    for code in [
+        RejectReasonCode::ReviewUnsupportedInput,
+        RejectReasonCode::ReviewInputTooLarge,
+    ] {
+        let (result, commit) = ("44".repeat(32), "c".repeat(40));
+        let local = gateway::reject_draft(&offer.id.to_hex(), &result, &seller, &commit, code, "");
+        let reject = builders::sign(
+            &buyer,
+            carriers::project(&offer, &local, None, None, &host()).unwrap(),
+        )
+        .unwrap();
+        let tags = wire::validate_private(&reject, &host()).unwrap();
+        assert_eq!(tags.get("reason_code"), Some(code.as_str()));
+        assert_eq!(tags.get("commit"), Some(commit.as_str()));
+        assert_eq!(tags.get("reply"), Some(result.as_str()));
+        assert_eq!(reject.content, "");
+    }
+}
+
 #[cfg(feature = "wallet")]
 #[test]
 fn interrupted_backfill_progress_survives_restart_without_overlap_starvation() {

@@ -64,10 +64,10 @@ git-repo announcement mobee also emits are **already** scoped by the relay
 
 > **Two flags for reviewers:**
 > 1. **Numbering mismatch (DVM vs maxplayer-core).** The fork uses NIP-90 DVM numbers
->    (5109/6109/7000); maxplayer-core owns the contiguous 3400-3407 block, of which this
->    relay accepts 3400-3406. Both are now accepted. The brief's "3401-3405 + 31990" was
->    close but off: the accepted trade block runs to **3406** (ACCEPT #329 — omitting it
->    would reject live pay-bind events; 3407 REJECT is not accepted here), and 31990 lives
+>    (5109/6109/7000); maxplayer-core owns the contiguous 3400-3407 block, all of which
+>    this relay accepts. Both are now accepted. The brief's "3401-3405 + 31990" was
+>    close but off: the accepted trade block runs to **3407** (3406 ACCEPT #329 — omitting it
+>    would reject live pay-bind events; 3407 REJECT #961), and 31990 lives
 >    in `mobee-relay-write-policy`'s `DISCOVERY_KINDS`, not `kinds.rs`.
 > 2. **Provenance.** Tonight's live trade posted its offer as kind **3401**, and
 >    weeks of testnut ran 3400-3406 — yet BOTH gudnuf branches define only the DVM
@@ -75,7 +75,7 @@ git-repo announcement mobee also emits are **already** scoped by the relay
 >    the fork here is an older DVM iteration. Worth locating the branch/rev that
 >    actually carries 3401 — but the superset accepts both, so nothing gates on it.
 >
-> **Scope (keeper:mobee-ruled):** the trade block 3400-3406 and heartbeat 30340
+> **Scope (keeper:mobee-ruled):** the trade block 3400-3407 and heartbeat 30340
 > → `MessagesWrite`; the self-describing discovery/config kinds 31990 (NIP-89) and
 > 10050 (DM-relay list) → `UsersWrite`, grouped with kind-0's identity class so an
 > auth-tiered deploy inherits the right permission surface. (Moot on today's open

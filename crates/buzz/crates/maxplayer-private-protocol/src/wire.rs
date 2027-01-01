@@ -190,6 +190,8 @@ const REJECT_REASONS: &[&str] = &[
     "verify_attestation_missing",
     "verify_attestation_mismatch",
     "checks_failed",
+    "review_unsupported_input",
+    "review_input_too_large",
     "other",
 ];
 

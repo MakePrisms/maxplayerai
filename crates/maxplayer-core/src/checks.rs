@@ -95,6 +95,10 @@ pub enum RejectReasonCode {
     VerifyAttestationMissing,
     VerifyAttestationMismatch,
     ChecksFailed,
+    /// The buyer's delivery review cannot read a file in the delivery.
+    ReviewUnsupportedInput,
+    /// The delivery is over the delivery review's size limit.
+    ReviewInputTooLarge,
 }
 
 impl RejectReasonCode {
@@ -108,6 +112,8 @@ impl RejectReasonCode {
             Self::VerifyAttestationMissing => "verify_attestation_missing",
             Self::VerifyAttestationMismatch => "verify_attestation_mismatch",
             Self::ChecksFailed => "checks_failed",
+            Self::ReviewUnsupportedInput => "review_unsupported_input",
+            Self::ReviewInputTooLarge => "review_input_too_large",
         }
     }
 }
@@ -805,6 +811,8 @@ timeout_secs = 1200
             RejectReasonCode::VerifyAttestationMissing,
             RejectReasonCode::VerifyAttestationMismatch,
             RejectReasonCode::ChecksFailed,
+            RejectReasonCode::ReviewUnsupportedInput,
+            RejectReasonCode::ReviewInputTooLarge,
         ]
         .map(RejectReasonCode::as_str);
         assert_eq!(
@@ -818,6 +826,8 @@ timeout_secs = 1200
                 "verify_attestation_missing",
                 "verify_attestation_mismatch",
                 "checks_failed",
+                "review_unsupported_input",
+                "review_input_too_large",
             ],
             "the buyer rejection enum emits only the protocol vocabulary"
         );
