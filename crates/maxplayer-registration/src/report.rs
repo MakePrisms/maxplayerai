@@ -40,6 +40,9 @@ pub const STATUSES: [&str; 5] = ["new", "triaged", "fixed", "wontfix", "duplicat
 #[allow(dead_code)] // validation only, see above
 struct Payload {
     v: u64,
+    /// What the report is (§3). Absent (every client before it existed, and bug reports since): a bug.
+    #[serde(default)]
+    kind: Option<Kind>,
     summary: String,
     client: Client,
     #[serde(default)]
@@ -57,6 +60,13 @@ struct Payload {
     /// again like every other string; at most [`MAX_LOG_TAIL_LINES`].
     #[serde(default)]
     log_tail: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Bug,
+    Feedback,
 }
 
 #[derive(Deserialize)]
@@ -708,6 +718,20 @@ mod tests {
             Err(Invalid::TooManyErrors)
         );
         assert!(with(&|v| v["errors"] = json!(vec![err.clone(); MAX_ERRORS])).is_ok());
+    }
+
+    #[test]
+    fn kind_is_bug_or_feedback_or_absent() {
+        for kind in [json!("bug"), json!("feedback"), Value::Null] {
+            let mut v = minimal();
+            v["kind"] = kind;
+            assert_eq!(parse_json(&v), Ok(v.clone()));
+        }
+        for kind in [json!("idea"), json!("Feedback"), json!(""), json!(1)] {
+            let mut v = minimal();
+            v["kind"] = kind;
+            assert_eq!(parse_json(&v), Err(Invalid::Body), "{v}");
+        }
     }
 
     /// An automatic report from a seller daemon (§12.3).

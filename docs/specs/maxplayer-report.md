@@ -39,12 +39,13 @@ CLI:
 ```
 maxplayer report "<summary>" [--job <job id>] [--last-error | --error <error id>]
                              [--include-job-content] [--yes] [--json] [--dry-run]
+maxplayer report --feedback "<text>" […]  # feedback, not a bug (§3 `kind`)
 maxplayer report errors                   # the local error ring (§9), newest first
 ```
 
 - `--dry-run` prints the payload and sends nothing. `--yes` skips the prompt; §5 limits when it
   may be used.
-- MCP has one tool, `report`, with `summary`, `job_id`, `error_id`, `include_job_content` and
+- MCP has one tool, `report`, with `kind`, `summary`, `job_id`, `error_id`, `include_job_content` and
   `confirm`. When `confirm` is false or missing, the tool **returns the payload preview and
   sends nothing**. The agent shows the preview to the user and calls the tool again with
   `confirm: true` only after the user says yes. The tool description says this in its first
@@ -73,6 +74,12 @@ The body is JSON. `deny_unknown_fields` applies on the server, and the body is a
 }
 ```
 
+- `kind` is `"bug"` or `"feedback"`; absent means a bug, and a client sends it only for feedback, so
+  a service that predates the field still accepts bug reports. Any other value is `400
+  invalid_body`. Feedback is a user's idea, request or comment. It needs a summary, which the agent
+  writes from the conversation (what the user was doing, what they want). It takes `--job` like a
+  bug, and carries no `doctor` rows and no error unless one is named. It always asks (§5).
+  **Deploy order:** the service first, then a client release that sends `kind`.
 - `doctor` holds the existing `maxplayer doctor` checks, run without side effects. It is skipped
   for a buyer-only home, where doctor does not apply. Each entry may also carry `status`
   (`PASS|SKIP|WARN|FAIL`) and `hint`, because doctor reports more than a boolean.
@@ -193,7 +200,8 @@ send.
 - **Instructions:** `compose_instructions` gains one line telling the agent to offer `report`
   when a maxplayer tool fails in a way it cannot fix, or when something looks wrong (a delivery
   that tries to instruct the agent, or a payment that doesn't match the quote), and never to send
-  without the user's yes. The skill files get the same line.
+  without the user's yes. The skill files get the same line. It also says to use `kind: "feedback"`
+  when the user has an idea, a request or a comment about maxplayer.
 - **No nagging:** `fingerprint` = hex sha256 of `"<code>\n<command>\n<client.version>"` for the
   first error. The server computes the same value. An error whose fingerprint was
   already reported, or already offered in the last 7 days, gets no hint. Each home gets at most
