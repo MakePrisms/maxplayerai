@@ -7394,7 +7394,10 @@ impl SellerNodeRunner {
             // targeting gate are ever recorded (`rate_gate_allows` refuses a foreign `p`-tag BEFORE
             // `record_offer`), so `targeted ⇒ p-tag == self` and the reconstruction is exact.
             if self.terminal_review_outcome(&row.offer_id) && !retries.contains(&row.offer_id) {
-                // Already logged once by `claim_offer`; stays parked until a retry ticket or expiry.
+                // Parked until a retry ticket or expiry. Say why now: a review that ended while the
+                // offer waited here was only ever seen in flight by `claim_offer`, so its outcome is
+                // not logged or reported yet. An outcome already logged is not logged again.
+                self.log_parked_review(&row.offer_id);
                 continue;
             }
             let Some(offer) = capacity_retry_offer(&row, &seller_pubkey) else {
@@ -10447,6 +10450,19 @@ impl SellerNodeRunner {
             .into_iter()
             .filter(|id| self.terminal_review_outcome(id))
             .collect()
+    }
+
+    /// Log the cached failed review of an offer the reconsider tick leaves parked, unless that
+    /// outcome was logged before.
+    fn log_parked_review(&self, job_id: &str) {
+        // Cloned out: `log_review_blocked` takes `review_checks` itself.
+        let error = self.review_checks.lock().ok().and_then(|checks| match checks.get(job_id) {
+            Some(Some(Err(error))) => Some(error.clone()),
+            _ => None,
+        });
+        if let Some(error) = error {
+            self.log_review_blocked(job_id, &error);
+        }
     }
 
     /// #1057: log a review failure once per offer and outcome; a re-drive of the same outcome is quiet.
@@ -20170,6 +20186,44 @@ mod tests {
             3,
             "availability outcomes are logged once per outcome too"
         );
+        runner.client.disconnect().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A review that is refused while its offer waits on the tick is logged by the next tick, not
+    /// only when a periodic backfill feeds the offer in again (up to 5 minutes later).
+    /// RED ON REVERT: drop the `log_parked_review` call in `reconsider_capacity_skips` and the tick
+    /// passes the offer over in silence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_refused_while_waiting_is_logged_by_the_next_tick() {
+        let (_relay, runner, root, buyer) = review_1057_seller("review-refused-waiting").await;
+        let lines = || {
+            runner
+                .review_blocked_lines
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let (id, offer) = offer_1057(&buyer, "refused while waiting", 300, now_unix() as u64 + 600);
+        // The review is in flight when the offer arrives: recorded, tick armed, nothing to log.
+        runner.review_checks.lock().unwrap().insert(id.clone(), None);
+        block_1057(&runner, &buyer, &id, &offer).await;
+        assert_eq!(lines(), 0, "a review in flight is not an outcome");
+        assert!(
+            runner
+                .capacity_skip_pending
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "the tick is armed for the pending review"
+        );
+        // It ends in a refusal. Only the tick runs; the offer is not fed in again.
+        settle_1057(&runner, &id, R1057_REFUSED);
+        assert_eq!(runner.reconsider_capacity_skips().await, 0);
+        assert_eq!(lines(), 1, "the tick logs the refusal");
+        // Later ticks (armed by other offers) and a backfill of the same offer stay quiet.
+        runner
+            .capacity_skip_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(runner.reconsider_capacity_skips().await, 0);
+        block_1057(&runner, &buyer, &id, &offer).await;
+        assert_eq!(lines(), 1, "one line per offer and outcome");
         runner.client.disconnect().await;
         let _ = std::fs::remove_dir_all(root);
     }
