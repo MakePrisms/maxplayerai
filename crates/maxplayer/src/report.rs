@@ -1,4 +1,4 @@
-//! `maxplayer report` — send a bug report to the maxplayer team (docs/specs/maxplayer-report.md).
+//! `maxplayer report` — send a bug report or feedback to the maxplayer team (docs/specs/maxplayer-report.md).
 //!
 //! ```text
 //! maxplayer report "<summary>" [--job <job id>] [--last-error | --error <error id>]
@@ -48,10 +48,11 @@ fn write_usage(out: &mut dyn Write) {
          \x20 maxplayer report errors [--json] [--home <dir>]\n\
          \x20 maxplayer report auto [on|off] [--home <dir>]\n\
          \n\
-         Sends a bug report to the maxplayer team: the summary, this maxplayer's version and OS, the\n\
-         home's relay and mint, `maxplayer doctor` (seller homes), the job named by --job, and errors\n\
-         from this home's error ring (the one named, or the last 5). Secrets, emails and home paths\n\
-         are redacted first; key files, the wallet and environment variables are never read into it.\n\
+         Sends a bug report, or the user's feedback, to the maxplayer team: the summary, this\n\
+         maxplayer's version and OS, the home's relay and mint, `maxplayer doctor` (seller homes), the\n\
+         job named by --job, and errors from this home's error ring (the one named, or the last 5).\n\
+         Secrets, emails and home paths are redacted first; key files, the wallet and environment\n\
+         variables are never read into it.\n\
          The whole payload is shown before anything is sent. In a terminal you are asked; without one\n\
          the payload is printed and nothing is sent: show it to the user, and run the command again\n\
          with --yes only after they agree. Never pass --yes without the user's yes.\n\

@@ -63,7 +63,7 @@ operations live on the `maxplayer` CLI, outside MCP; the one exception is the re
 `wallet_pending` tool (every `wallet` build, listed last), which is `maxplayer wallet pending --json`:
 sent tokens whose proofs are still `PENDING_SPENT` here, with their NUT-07 state at the mint.
 
-Bug reports (spec `docs/specs/maxplayer-report.md`, PR #1676): `report` (CLI
+Bug reports and feedback (spec `docs/specs/maxplayer-report.md`, PR #1676): `report` (CLI
 `maxplayer report`) sends a redacted report to the maxplayer team. Without `confirm: true` it only
 returns the preview; the agent confirms only after its human said yes. `kind: "feedback"` (CLI
 `--feedback`) sends the user's idea or request the same way, without doctor rows or unnamed

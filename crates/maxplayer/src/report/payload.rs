@@ -78,9 +78,12 @@ pub struct Request {
 impl Request {
     /// Spec §5: with `reports.auto = "always"`, a report made only of error-ring entries (no
     /// summary written by the agent, no job content) goes out without a prompt. Everything else
-    /// asks.
+    /// asks, feedback always.
     pub fn may_send_without_asking(&self, auto: ReportsAuto) -> bool {
-        auto == ReportsAuto::Always && self.summary.is_none() && !self.include_job_content
+        auto == ReportsAuto::Always
+            && self.kind == Kind::Bug
+            && self.summary.is_none()
+            && !self.include_job_content
     }
 }
 
@@ -1352,5 +1355,8 @@ pub(crate) mod tests {
         req.include_job_content = true;
         assert!(!req.may_send_without_asking(ReportsAuto::Always));
         assert!(!request(Some("x")).may_send_without_asking(ReportsAuto::Always));
+        let mut feedback = request(None);
+        feedback.kind = Kind::Feedback;
+        assert!(!feedback.may_send_without_asking(ReportsAuto::Always));
     }
 }
