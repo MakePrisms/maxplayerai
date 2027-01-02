@@ -49,9 +49,22 @@ pub enum ErrorChoice {
     Id(String),
 }
 
+/// What a report is (spec §3 `kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    /// Something went wrong. Sent without a `kind` field, so a service older than the field still
+    /// accepts it.
+    #[default]
+    Bug,
+    /// An idea, a request or a comment from the user: their text, without doctor rows, and with an
+    /// error only when one is named.
+    Feedback,
+}
+
 /// What the agent asked to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    pub kind: Kind,
     /// Free text written by the agent (`None`: an error-ring report).
     pub summary: Option<String>,
     pub job_id: Option<String>,
@@ -172,9 +185,20 @@ pub fn build(
     request: &Request,
     sources: &dyn Sources,
 ) -> Result<Built, String> {
-    let errors = select_errors(&home.root, &request.errors)?;
+    let feedback = request.kind == Kind::Feedback;
+    if feedback && request.summary.is_none() {
+        return Err(
+            "Feedback needs text: say what the user wants to tell the maxplayer team.".to_owned(),
+        );
+    }
+    let errors = if feedback && request.errors == ErrorChoice::Recent {
+        Vec::new()
+    } else {
+        select_errors(&home.root, &request.errors)?
+    };
     let summary = match request.summary.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() => cut(text, SUMMARY_MAX_CHARS),
+        Some(_) if feedback => return Err("The feedback text is empty.".to_owned()),
         Some(_) => return Err("The summary is empty: say in one line what went wrong.".to_owned()),
         // An error-ring report has no free text; the service still gets a title from the error.
         None => match errors.first() {
@@ -196,6 +220,7 @@ pub fn build(
     };
     assemble(
         home,
+        request.kind,
         summary,
         request.surface,
         request.mcp_client.clone(),
@@ -222,6 +247,7 @@ pub fn build_daemon(
     }
     assemble(
         home,
+        Kind::Bug,
         cut(summary, SUMMARY_MAX_CHARS),
         Surface::Daemon,
         None,
@@ -236,6 +262,7 @@ pub fn build_daemon(
 #[allow(clippy::too_many_arguments)]
 fn assemble(
     home: &MaxplayerHome,
+    kind: Kind,
     summary: String,
     surface: Surface,
     mcp_client: Option<String>,
@@ -245,8 +272,8 @@ fn assemble(
     sources: &dyn Sources,
 ) -> Result<Built, String> {
     let role = role(home);
-    // Spec §3: doctor does not apply to a buyer-only home.
-    let doctor: Vec<Value> = if role == "buyer" {
+    // Spec §3: doctor does not apply to a buyer-only home, nor to feedback.
+    let doctor: Vec<Value> = if role == "buyer" || kind == Kind::Feedback {
         Vec::new()
     } else {
         sources
@@ -290,6 +317,9 @@ fn assemble(
         "job": job,
         "errors": errors.iter().map(ErrorEntry::to_payload).collect::<Vec<_>>(),
     });
+    if kind == Kind::Feedback {
+        payload["kind"] = json!("feedback");
+    }
     if let Some(lines) = log_tail {
         payload["log_tail"] = json!(lines);
     }
@@ -768,6 +798,7 @@ pub(crate) mod tests {
 
     pub(crate) fn request(summary: Option<&str>) -> Request {
         Request {
+            kind: Kind::Bug,
             summary: summary.map(str::to_owned),
             job_id: None,
             errors: ErrorChoice::Recent,
@@ -813,6 +844,7 @@ pub(crate) mod tests {
             "payload",
             &[
                 "v",
+                "kind",
                 "summary",
                 "client",
                 "home",
@@ -832,6 +864,9 @@ pub(crate) mod tests {
         }
         if p["v"] != 1 {
             return Err("v is not 1".into());
+        }
+        if !matches!(p["kind"].as_str(), Some("bug" | "feedback")) && !p["kind"].is_null() {
+            return Err("kind".into());
         }
         let summary = p["summary"]
             .as_str()
@@ -956,6 +991,7 @@ pub(crate) mod tests {
         server_rules_v1(&minimal).unwrap();
         for (path, value) in [
             ("/v", json!(2)),
+            ("/kind", json!("idea")),
             ("/summary", json!(" ")),
             ("/summary", json!("é".repeat(2001))),
             ("/log_tail", json!("x")),
@@ -1046,10 +1082,8 @@ pub(crate) mod tests {
         server_rules_v1(p).unwrap();
     }
 
-    #[test]
-    fn a_seller_home_carries_redacted_doctor_rows() {
-        let mut home = temp_home("seller");
-        home.config.seller = Some(maxplayer_core::home::SellerConfig {
+    fn seller_config() -> maxplayer_core::home::SellerConfig {
+        maxplayer_core::home::SellerConfig {
             agent_command: vec!["claude".into()],
             rate_sats: 5,
             takes_no_payment: false,
@@ -1064,7 +1098,13 @@ pub(crate) mod tests {
             slots: 1,
             claim_award_timeout_secs: None,
             min_claim_remaining_secs: None,
-        });
+        }
+    }
+
+    #[test]
+    fn a_seller_home_carries_redacted_doctor_rows() {
+        let mut home = temp_home("seller");
+        home.config.seller = Some(seller_config());
         let sources = FakeSources::default();
         let built = build(&home, &request(Some("x")), &sources).unwrap();
         assert_eq!(built.payload["home"]["role"], "seller");
@@ -1154,6 +1194,43 @@ pub(crate) mod tests {
                 .contains("error ring is empty")
         );
         assert!(build(&home, &request(Some("  ")), &sources).is_err());
+    }
+
+    /// Feedback is the user's text and the job it is about: marked `kind`, no doctor run even on a
+    /// seller home, and no ring error unless one is named.
+    #[test]
+    fn feedback_is_marked_and_carries_no_diagnostics_it_was_not_given() {
+        let mut home = temp_home("feedback");
+        home.config.seller = Some(seller_config());
+        let entry = ring::record(&home.root, "collect", "boom", &Redactor::default(), 5).unwrap();
+        let sources = FakeSources::default();
+        let mut req = request(Some("let me pick the model per job"));
+        req.kind = Kind::Feedback;
+        req.job_id = Some("a".repeat(64));
+        let p = build(&home, &req, &sources).unwrap().payload;
+        server_rules_v1(&p).unwrap();
+        assert_eq!(p["kind"], "feedback");
+        assert_eq!(p["summary"], "let me pick the model per job");
+        assert_eq!(p["job"]["id"], "a".repeat(64));
+        assert_eq!(p["errors"], json!([]));
+        assert_eq!(p["doctor"], json!([]));
+        assert_eq!(*sources.doctor_calls.borrow(), 0);
+
+        req.errors = ErrorChoice::Id(entry.id.clone());
+        let built = build(&home, &req, &sources).unwrap();
+        assert_eq!(built.payload["errors"][0]["id"], entry.id.as_str());
+
+        // An error never stands in for the user's words.
+        for (summary, says) in [(None, "needs text"), (Some("  ".to_owned()), "is empty")] {
+            req.summary = summary;
+            let refused = build(&home, &req, &sources).unwrap_err();
+            assert!(refused.contains(says), "{refused}");
+        }
+
+        // A bug report has no `kind`, so a service that predates the field still takes it.
+        let bug = build(&home, &request(Some("x")), &sources).unwrap().payload;
+        assert!(bug.get("kind").is_none());
+        assert_eq!(bug["errors"][0]["id"], entry.id.as_str());
     }
 
     #[test]

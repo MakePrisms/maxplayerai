@@ -65,8 +65,9 @@ sent tokens whose proofs are still `PENDING_SPENT` here, with their NUT-07 state
 
 Bug reports (spec `docs/specs/maxplayer-report.md`, PR #1676): `report` (CLI
 `maxplayer report`) sends a redacted report to the maxplayer team. Without `confirm: true` it only
-returns the preview; the agent confirms only after its human said yes. Unexpected tool and command
-errors go to `<home>/errors.jsonl`, and an error result may end with one line offering a report.
+returns the preview; the agent confirms only after its human said yes. `kind: "feedback"` (CLI
+`--feedback`) sends the user's idea or request the same way, without doctor rows or unnamed
+errors. Unexpected tool and command errors go to `<home>/errors.jsonl`, and an error result may end with one line offering a report.
 
 Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `wallet` build also
 lists thirteen team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_settings`, `team_invites`,

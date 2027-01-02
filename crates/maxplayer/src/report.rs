@@ -3,6 +3,7 @@
 //! ```text
 //! maxplayer report "<summary>" [--job <job id>] [--last-error | --error <error id>]
 //!                              [--include-job-content] [--yes] [--json] [--dry-run] [--home <dir>]
+//! maxplayer report --feedback "<text>" [the same options]
 //! maxplayer report errors [--json] [--home <dir>]
 //! maxplayer report auto [on|off] [--home <dir>]
 //! ```
@@ -43,6 +44,7 @@ fn write_usage(out: &mut dyn Write) {
         "Usage:\n\
          \x20 maxplayer report \"<what went wrong>\" [--job <job id>] [--last-error | --error <error id>]\n\
          \x20                  [--include-job-content] [--yes] [--json] [--dry-run] [--home <dir>]\n\
+         \x20 maxplayer report --feedback \"<idea, request or comment>\" [--job <job id>] [the same options]\n\
          \x20 maxplayer report errors [--json] [--home <dir>]\n\
          \x20 maxplayer report auto [on|off] [--home <dir>]\n\
          \n\
@@ -53,6 +55,8 @@ fn write_usage(out: &mut dyn Write) {
          The whole payload is shown before anything is sent. In a terminal you are asked; without one\n\
          the payload is printed and nothing is sent: show it to the user, and run the command again\n\
          with --yes only after they agree. Never pass --yes without the user's yes.\n\
+         --feedback: the text is feedback from the user, not a bug. No doctor rows go along, and an\n\
+         \x20 error only with --last-error or --error. Say what they were doing and what they want.\n\
          --job: a job id (64 hex). Its prompt and delivery go along only with --include-job-content.\n\
          --last-error / --error <id>: the newest ring error, or one from `maxplayer report errors`.\n\
          \x20 With one of these the summary may be left out.\n\
@@ -72,6 +76,7 @@ fn write_usage(out: &mut dyn Write) {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Opts {
     summary: Option<String>,
+    feedback: bool,
     job: Option<String>,
     last_error: bool,
     error: Option<String>,
@@ -108,6 +113,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--job" => opts.job = Some(value()?),
             "--error" => opts.error = Some(value()?),
             "--home" => opts.home = Some(PathBuf::from(value()?)),
+            "--feedback" => opts.feedback = true,
             "--last-error" => opts.last_error = true,
             "--include-job-content" => opts.include_job_content = true,
             "--yes" => opts.yes = true,
@@ -368,6 +374,11 @@ fn file(
         );
     }
     let request = payload::Request {
+        kind: if opts.feedback {
+            payload::Kind::Feedback
+        } else {
+            payload::Kind::Bug
+        },
         summary: opts.summary.clone(),
         job_id: opts.job.clone(),
         errors: match (&opts.error, opts.last_error) {
@@ -747,6 +758,31 @@ mod consent_tests {
         assert_eq!(shown["sent"], false);
         assert_eq!(shown["payload"]["summary"], "award hangs");
         assert!(sink.sent.borrow().is_empty());
+    }
+
+    /// `--feedback` goes out as feedback, and only after the same yes, whatever `reports.auto` says.
+    #[test]
+    fn feedback_is_sent_as_feedback_and_always_asks() {
+        let mut home = temp_home("cli-feedback");
+        home.config.reports.auto = ReportsAuto::Always;
+        let sink = RecordingSink::default();
+        let (code, _, _) = drive(&home, &["--feedback", "add dark mode"], false, "", &sink);
+        assert_eq!(code, NOT_SENT);
+        assert!(sink.sent.borrow().is_empty());
+        let (code, _, err) = drive(&home, &["--feedback", "--yes"], false, "", &sink);
+        assert_eq!(code, RUNTIME_ERROR);
+        assert!(err.contains("Feedback needs text"), "{err}");
+        let (code, _, _) = drive(
+            &home,
+            &["--feedback", "add dark mode", "--yes"],
+            false,
+            "",
+            &sink,
+        );
+        assert_eq!(code, SUCCESS);
+        assert_eq!(sink.sent.borrow().len(), 1);
+        assert_eq!(sink.sent.borrow()[0]["kind"], "feedback");
+        assert_eq!(sink.sent.borrow()[0]["summary"], "add dark mode");
     }
 
     #[test]

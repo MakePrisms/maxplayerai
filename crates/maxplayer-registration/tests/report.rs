@@ -136,8 +136,18 @@ async fn a_linked_key_files_and_the_service_scrubs_what_the_client_missed() {
     b.as_object_mut().unwrap().remove("errors");
     let r = file(&app, &agent, b).await;
     assert_eq!(r.status, 201, "{:?}", r.body);
-    let (_, _, fingerprint, _) = stored(&app, r.body["id"].as_str().unwrap()).await;
+    let (payload, _, fingerprint, _) = stored(&app, r.body["id"].as_str().unwrap()).await;
     assert_eq!(fingerprint, None);
+    assert_eq!(payload.get("kind"), None, "a bug report names no kind");
+
+    // Feedback is stored with its kind, which is how triage tells it from a bug.
+    let mut b = body("let me pick the model per job");
+    b.as_object_mut().unwrap().remove("errors");
+    b["kind"] = json!("feedback");
+    let r = file(&app, &agent, b).await;
+    assert_eq!(r.status, 201, "{:?}", r.body);
+    let (payload, _, _, _) = stored(&app, r.body["id"].as_str().unwrap()).await;
+    assert_eq!(payload["kind"], "feedback");
 }
 
 #[tokio::test]
@@ -189,6 +199,14 @@ async fn bad_reports_are_refused_and_use_none_of_the_quota() {
             {
                 let mut b = body("x");
                 b.as_object_mut().unwrap().remove("client");
+                b
+            },
+            "invalid_body",
+        ),
+        (
+            {
+                let mut b = body("x");
+                b["kind"] = json!("praise");
                 b
             },
             "invalid_body",

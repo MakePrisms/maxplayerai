@@ -33,7 +33,7 @@ accepted once.
 | POST | `/account/team/invite` | NIP-98 | `{channel, expires_in_secs?}` → `{link, channel, expires_at, expires_in_secs}` (a linked team member; the invite key must already be in the team) |
 | POST | `/account/team/join` | NIP-98 | `{token}` → `{status:"joined", channel}` (a linked key; the invite key adds it with kind 9000) |
 | POST | `/account/team/revoke` | NIP-98 | `{channel}` → `{revoked, channel}` (a linked team member; the invite key then leaves) |
-| POST | `/account/report` | NIP-98 | a v1 report (≤ 64 KiB) → `201 {id:"rpt_<ULID>"}` (a linked key) |
+| POST | `/account/report` | NIP-98 | a v1 report (≤ 64 KiB; `kind` is `bug`, the default, or `feedback`) → `201 {id:"rpt_<ULID>"}` (a linked key) |
 | GET | `/account/report/triage?after=<id>&limit=<1-100>` | NIP-98 | → `{reports:[{id, created_at, status, pubkey, fingerprint, payload}], next_after}` (a key in `[reports] triage_pubkeys`) |
 | POST | `/account/report/triage/<id>` | NIP-98 | `{status}` → `{id, status}` (same keys) |
 
